@@ -42,6 +42,7 @@ cask 'mos'
 # Linters and Languages
 brew 'shellcheck'
 brew 'python'
+brew 'uv' # merge Codex preferences into an existing config
 brew 'node'
 
 # Completion

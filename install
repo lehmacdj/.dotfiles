@@ -221,3 +221,12 @@ if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
         qlmanage -r cache
     fi
 fi
+
+# Codex shares config.toml with machine-specific state. A fresh install only
+# needs a private copy; use a TOML-aware merge on machines with existing state.
+codex_config="$HOME/.codex/config.toml"
+if [ ! -e "$codex_config" ] && [ ! -L "$codex_config" ]; then
+    install -m 600 "$DOTFILES/llm/codex.toml" "$codex_config"
+elif ! cmp -s "$DOTFILES/llm/codex.toml" "$codex_config"; then
+    uv run --script "$DOTFILES/llm/install-codex-config.py" "$codex_config"
+fi

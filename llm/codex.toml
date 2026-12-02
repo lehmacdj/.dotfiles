@@ -1,0 +1,23 @@
+# Portable preferences merged into ~/.codex/config.toml by ./install.
+model = "gpt-6.2-astra"
+model_reasoning_effort = "high"
+personality = "friendly"
+approvals_reviewer = "auto_review"
+
+[features]
+memories = true
+
+[memories]
+generate_memories = true
+use_memories = true
+
+[tui]
+# Match the Claude footer order. Codex reports remaining quota in each window.
+status_line = [
+  "context-used",
+  "context-window-size",
+  "current-dir",
+  "five-hour-limit",
+  "weekly-limit",
+  "model-with-reasoning",
+]
