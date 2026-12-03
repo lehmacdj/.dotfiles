@@ -1,0 +1,9 @@
+{
+  "allowNonWorkspaceAccess": true,
+  "editorMode": "vim",
+  "model": "Gemini 4 Neon (High)",
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/antigravity-cli/statusline.sh"
+  }
+}

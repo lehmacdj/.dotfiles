@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s extglob
+
+# Antigravity CLI (agy) feeds session state as JSON on stdin.
+input="$(cat)"
+
+# Pull everything out in one jq pass, one field per line. Reading line-by-line
+# preserves empty fields so absent optional values don't shift later ones.
+mapfile -t fields < <(
+  printf '%s' "$input" | jq -r '
+    def quota_prefix:
+      if ((.model.display_name // .model.id // "") | test("claude|gpt"; "i"))
+      then "3p"
+      else "gemini"
+      end;
+    def quota_used($bucket):
+      .quota[$bucket]
+      | select(. != null and ((.disabled // false) | not)
+               and .remaining_fraction != null)
+      | ([0, ([100, ((1 - .remaining_fraction) * 100)] | min)] | max);
+
+    [
+      (.conversation_id // .session_id // ""),
+      (.model.display_name // "?"),
+      (.workspace.current_dir // .cwd // "?"),
+      (if (.context_window.used_percentage != null)
+          and ((.context_window.context_window_size // 0) > 0)
+       then ((.context_window.used_percentage
+              * .context_window.context_window_size / 100) | round)
+       else ((.context_window.total_input_tokens // 0)
+             + (.context_window.total_output_tokens // 0))
+       end),
+      (.context_window.context_window_size // 0),
+      (.context_window.used_percentage // ""),
+      (quota_used("\(quota_prefix)-5h") // ""),
+      (quota_used("\(quota_prefix)-weekly") // ""),
+      (.cycle_mode // ""),
+      (.vim.mode // ""),
+      (.terminal_width // 0)
+    ] | .[]
+  '
+)
+conversation_id="${fields[0]}"
+model="${fields[1]}"
+cwd="${fields[2]}"
+ctx_used="${fields[3]}"
+ctx_size="${fields[4]}"
+ctx_pct="${fields[5]}"
+five="${fields[6]}"
+seven="${fields[7]}"
+cycle_mode="${fields[8]}"
+vim_mode="${fields[9]}"
+term_width="${fields[10]}"
+
+bold=$'\033[1m'
+blue=$'\033[34m'
+magenta=$'\033[35m'
+yellow=$'\033[33m'
+red=$'\033[31m'
+reset=$'\033[0m'
+
+# Threshold color for a usage percentage: default color until 70, then yellow
+# 70-89, red >=90.
+color_for() {
+  if   (( $1 >= 90 )); then printf '%s' "$red"
+  elif (( $1 >= 70 )); then printf '%s' "$yellow"
+  fi
+}
+
+# --- directory -------------------------------------------------------------
+# format-path emits a `|` marker between the path prefix and the repo name so
+# the two can be colored differently. Mirror the zsh prompt (_prompt_dir in
+# zsh/prompt.zsh): bold throughout, prefix blue, repo name magenta, subpath blue.
+formatted="$("$HOME/.dotfiles/bin/format-path" "$cwd")"
+if [[ "$formatted" == *"|"* ]]; then
+  prefix="${formatted%%|*}"
+  repo_part="${formatted#*|}"
+  if [[ "$repo_part" == *"/"* ]]; then
+    repo_name="${repo_part%%/*}"
+    subpath="${repo_part#*/}"
+    dir="${bold}${blue}${prefix}${magenta}${repo_name}${blue}/${subpath}${reset}"
+  else
+    dir="${bold}${blue}${prefix}${magenta}${repo_part}${reset}"
+  fi
+else
+  dir="${bold}${blue}${formatted}${reset}"
+fi
+
+# --- context usage (e.g. 149k/1049k 14%) -----------------------------------
+fmt_k() { printf '%dk' $(( (${1:-0} + 500) / 1000 )); }
+ctx=""
+if (( ctx_size > 0 )); then
+  if [[ -n "$ctx_pct" ]]; then
+    ctx_pct="$(LC_NUMERIC=C printf '%.0f' "$ctx_pct")"
+  else
+    ctx_pct=$(( ctx_used * 100 / ctx_size ))
+  fi
+  ctx="$(color_for "$ctx_pct")$(fmt_k "$ctx_used")/$(fmt_k "$ctx_size") ${ctx_pct}%${reset}"
+fi
+
+# --- usage limits (the data behind /usage) ---------------------------------
+five_seg=""
+if [[ -n "$five" ]]; then
+  p="$(LC_NUMERIC=C printf '%.0f' "$five")"
+  five_seg="$(color_for "$p")5h ${p}% used${reset}"
+fi
+seven_seg=""
+if [[ -n "$seven" ]]; then
+  p="$(LC_NUMERIC=C printf '%.0f' "$seven")"
+  seven_seg="$(color_for "$p")7d ${p}% used${reset}"
+fi
+
+# --- assemble, joining non-empty segments with " | " -----------------------
+# Order: conversation id, context window, directory, usage limits, model,
+# cycle mode, vim mode.
+parts=()
+[[ -n "$conversation_id" ]] && parts+=("$conversation_id")
+[[ -n "$ctx" ]] && parts+=("$ctx")
+parts+=("$dir")
+[[ -n "$five_seg" ]] && parts+=("$five_seg")
+[[ -n "$seven_seg" ]] && parts+=("$seven_seg")
+parts+=("$model")
+[[ -n "$cycle_mode" ]] && parts+=("$cycle_mode")
+[[ -n "$vim_mode" ]] && parts+=("$vim_mode")
+
+visible_len() {
+  local stripped="${1//$'\033'\[*([0-9;])m/}"
+  printf '%d' "${#stripped}"
+}
+
+out=""
+line=""
+line_len=0
+for p in "${parts[@]}"; do
+  p_len="$(visible_len "$p")"
+  if [[ -z "$line" ]]; then
+    line="$p"
+    line_len="$p_len"
+  elif (( term_width > 0 && line_len + 3 + p_len > term_width )); then
+    [[ -n "$out" ]] && out+=$'\n'
+    out+="$line"
+    line="$p"
+    line_len="$p_len"
+  else
+    line+=" | $p"
+    line_len=$(( line_len + 3 + p_len ))
+  fi
+done
+if [[ -n "$line" ]]; then
+  [[ -n "$out" ]] && out+=$'\n'
+  out+="$line"
+fi
+printf '%s' "$out"

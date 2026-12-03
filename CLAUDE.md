@@ -4,7 +4,7 @@ This repo stores my dotfiles / most of the config that I need to setup a new com
 Configuration files are stored with a suffix that tells the `install` script where it should be symlinked. e.g.:
 - `<file>.symdot` => `~/.<file>`
 - `<file>.symconfig` => `~/.config/<file>`
-- `<file>.symclaude` / `.symcodex` / `.symgemini` => `~/.claude/` / `~/.codex/` / `~/.gemini/`
+- `<file>.symclaude` / `.symcodex` / `.symgemini` / `.symagy` => `~/.claude/` / `~/.codex/` / `~/.gemini/` / `~/.gemini/antigravity-cli/`
 
 Files may be in any subdirectory of the repo; this is used to organize config files.
 
