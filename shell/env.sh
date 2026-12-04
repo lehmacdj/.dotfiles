@@ -4,12 +4,23 @@
 # Some source files might not exist if their respective tools aren't installed
 # shellcheck disable=1091
 
-# System name
-[ "$(uname)" = "Darwin" ] && export DARWIN=1
-[ "$(uname)" = "Linux" ] && export LINUX=1
+# System name (zero forks via $OSTYPE; falls back to uname if unset)
+case "${OSTYPE-}" in
+    darwin*) export DARWIN=1 ;;
+    linux*)  export LINUX=1 ;;
+    *)
+        case "$(uname)" in
+            Darwin) export DARWIN=1 ;;
+            Linux)  export LINUX=1 ;;
+        esac
+        ;;
+esac
 
 if [ -n "$ZSH_VERSION" ]; then
     shell_string="zsh"
+    # Deduplicate PATH/MANPATH/FPATH natively in zsh (avoids consolidate-path forks)
+    typeset -U path manpath fpath
+    zmodload -F zsh/stat b:zstat 2>/dev/null
 elif [ -n "$BASH_VERSION" ]; then
     shell_string="bash"
 else
@@ -17,7 +28,39 @@ else
 fi
 
 export DOTFILES_CACHE="$HOME/.cache/dotfiles"
-mkdir -p "$DOTFILES_CACHE"
+[ -d "$DOTFILES_CACHE" ] || mkdir -p "$DOTFILES_CACHE"
+
+# Source cached output of a tool's shell-init command, regenerating when the
+# tool binary changes (resolved path + inode/mtime in zsh, -nt in bash).
+_dotfiles_source_cached() {
+    local cache="$DOTFILES_CACHE/$1" bin="$2"
+    shift 2
+    local fresh=0
+    if [ -n "$ZSH_VERSION" ]; then
+        local -A _st
+        local _key="" _hdr=""
+        if zstat -H _st -- "$bin" 2>/dev/null; then
+            _key="# ${bin:A} ${_st[inode]}.${_st[mtime]}"
+            if [ -f "$cache" ] && { IFS= read -r _hdr <"$cache"; } 2>/dev/null \
+                && [ "$_hdr" = "$_key" ]; then
+                fresh=1
+            fi
+        elif [ -f "$cache" ] && [ ! "$bin" -nt "$cache" ]; then
+            fresh=1
+        fi
+        if [ "$fresh" -eq 0 ]; then
+            [ -d "$DOTFILES_CACHE" ] || mkdir -p "$DOTFILES_CACHE"
+            { printf '%s\n' "$_key"; "$@"; } >| "$cache.$$" \
+                && mv -f "$cache.$$" "$cache"
+        fi
+    else
+        if [ ! -f "$cache" ] || [ "$bin" -nt "$cache" ]; then
+            [ -d "$DOTFILES_CACHE" ] || mkdir -p "$DOTFILES_CACHE"
+            "$@" > "$cache.$$" && mv -f "$cache.$$" "$cache"
+        fi
+    fi
+    [ -f "$cache" ] && source "$cache"
+}
 
 # Path configuration
 cond_path_add () {
@@ -26,9 +69,10 @@ cond_path_add () {
 }
 
 # Homebrew
-if [ -f /opt/homebrew/bin/brew ]; then
-    # shellcheck disable=1090
-    source <(/opt/homebrew/bin/brew shellenv "$shell_string")
+if [ -x /opt/homebrew/bin/brew ]; then
+    _dotfiles_source_cached "brew-shellenv.$shell_string" \
+        /opt/homebrew/bin/brew \
+        /opt/homebrew/bin/brew shellenv "$shell_string"
 fi
 
 # Private bin
@@ -83,19 +127,26 @@ fi
 # setup rbenv
 # add executables on rbenv path to the bin
 cond_path_add "$HOME/.rbenv/bin"
-# shellcheck disable=1090
-if command -v rbenv >/dev/null 2>&1; then
-    source <(rbenv init - --no-rehash "$shell_string")
+_rbenv_bin=""
+if [ -n "$ZSH_VERSION" ]; then
+    _rbenv_bin="${commands[rbenv]-}"
+else
+    _rbenv_bin="$(command -v rbenv 2>/dev/null || true)"
 fi
+if [ -n "$_rbenv_bin" ]; then
+    _dotfiles_source_cached "rbenv-init.$shell_string" \
+        "$_rbenv_bin" \
+        "$_rbenv_bin" init - --no-rehash "$shell_string"
+fi
+unset _rbenv_bin
 
 # claude code
 cond_path_add "$HOME/.claude/local"
 
-# PROFILE_ZSH=1 shows that consolidate path is fairly slow, maybe we can just
-# reorganize to avoid adding dups; maybe a file with paths we want in env + a
-# single script that iterates through them and then adds them #performance
-PATH="$(consolidate-path "$PATH")"
-MANPATH="$(consolidate-path "$MANPATH")"
+if [ -z "$ZSH_VERSION" ]; then
+    PATH="$(consolidate-path "$PATH")"
+    MANPATH="$(consolidate-path "$MANPATH")"
+fi
 export PATH
 export MANPATH
 
@@ -137,7 +188,9 @@ cond_fpath_add "$HOME/.local/share/zsh-completions"
 cond_fpath_add /usr/local/share/zsh-completions
 cond_fpath_add "$HOMEBREW_PREFIX/share/zsh-completions"
 cond_fpath_add "$HOME/src/beets/extra" # beets zsh completion script lives here
-FPATH="$(consolidate-path "$FPATH")"
+if [ -z "$ZSH_VERSION" ]; then
+    FPATH="$(consolidate-path "$FPATH")"
+fi
 export FPATH
 
 # Add completions to fpath for zsh

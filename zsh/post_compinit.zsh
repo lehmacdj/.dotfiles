@@ -10,4 +10,12 @@
 autoload -U +X bashcompinit && bashcompinit
 
 # defines a compdef completion for jj based on its own completion script
-source <(COMPLETE=zsh jj)
+# (cached by jj binary path/mtime when _dotfiles_source_cached is available)
+if [[ -n ${commands[jj]-} ]]; then
+  if (( $+functions[_dotfiles_source_cached] )); then
+    _dotfiles_source_cached "jj-completions.zsh" "${commands[jj]}" \
+      env COMPLETE=zsh "${commands[jj]}"
+  else
+    source <(COMPLETE=zsh jj)
+  fi
+fi

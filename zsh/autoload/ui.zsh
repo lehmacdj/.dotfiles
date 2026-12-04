@@ -1,4 +1,4 @@
-# prompt is sourced in zsh/zshrc.symdot so it can be shared with instant-zsh-pre
+# prompt is sourced directly in zsh/zshrc.symdot
 
 # Opt out of kitty's built-in title hooks so we control idle and preexec titles
 # (including resolving `fg` / `%jobspec` to the foregrounded command).

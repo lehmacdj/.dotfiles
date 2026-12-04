@@ -3,67 +3,59 @@
 export DOTFILES="${${(%):-%x}:A:h:h}"
 [ -n "$PROFILE_ZSH" ] && source "$DOTFILES/zsh/start-profiling.zsh" || true
 
-if [ -f "$_zplug_lock[job]" ]; then
-    >&2 echo "zplug lock file is leftover, this may inhibit job control (e.g. fg/bg)"
-    >&2 echo 'you might want to remove it manually: `rm $_zplug_lock[job]`'
-fi
+# Environment must load first (PATH, FPATH, EDITOR, cache helper, etc.)
+source "$DOTFILES/shell/env.sh"
+source "$DOTFILES/shell/aliases.sh"
+source "$DOTFILES/shell/fzf.sh"
 
-source "$HOME/.zplug/init.zsh"
+# Local zsh config (completion styles in ui.zsh must run before compinit)
+for _f in "$DOTFILES"/zsh/autoload/*.zsh; do
+  source "$_f"
+done
+unset _f
 
-# Serialize `zplug load` across concurrent shell startups. zplug's cache
-# regeneration races: when N shells start in parallel and all see a stale
-# cache, each resets the cache files and then appends its own copy of every
-# entry, leaving N duplicate entries per plugin. That cascades for plugins
-# like starship that wrap zle widgets idempotently-but-not-safely, producing
-# infinite recursion in `zle-keymap-select` once N >= 3.
-zplug-load-locked() {
-  zmodload -F zsh/system b:zsystem 2>/dev/null
-  local lockfile="${ZPLUG_HOME:-$HOME/.zplug}/cache/.load.lock"
-  [[ -e $lockfile ]] || : >> "$lockfile"
-  local fd
-  if zsystem flock -f fd -t 30 "$lockfile" 2>/dev/null; then
-    zplug load "$@"
-    local ret=$?
-    zsystem flock -u $fd
-    return $ret
-  fi
-  # fall back to unlocked load if the lock can't be acquired
-  zplug load "$@"
-}
-
-# some things depend on env.sh, so we need to load it first
-zplug "$DOTFILES/shell", from:"local", use:"env.sh", defer:0
-
-zplug "$DOTFILES/shell", from:"local", use:"{aliases,fzf}.sh", defer:1
-zplug "$DOTFILES/zsh/autoload", from:"local", defer:1
-zplug "zsh-users/zsh-history-substring-search", defer:1
-zplug 'zplug/zplug', hook-build:'zplug --self-manage', defer:1
-
-# after compinit
-zplug "zsh-users/zsh-syntax-highlighting", defer:2
-zplug "$DOTFILES/zsh", from:"local", use:"post_compinit.zsh", defer:2
-
-# Load prompt before instant-zsh-pre so the loading preview shares the exact
-# left and synchronous right prompt (~1.5 ms, zero forks).
 source "$DOTFILES/zsh/prompt.zsh"
 
-# check if there are plugins that need to be installed
-if ! zplug check --verbose; then
-    printf "Install? [y/N]: "
-    if read -q; then
-        >&2 echo; zplug install
-    fi
-    # on first load, show loading
-    zplug-load-locked --verbose
-    [ -f "$HOME/.local.zsh" ] && source "$HOME/.local.zsh"
+_zsh_plugins="$DOTFILES/zsh/plugins"
+_zsh_plugins_missing=0
+if [[ -f "$_zsh_plugins/zsh-history-substring-search/zsh-history-substring-search.zsh" ]]; then
+  source "$_zsh_plugins/zsh-history-substring-search/zsh-history-substring-search.zsh"
 else
-    # otherwise just let the plugins go, with instant prompt loading
-    source "$DOTFILES/zsh/instant-zsh.zsh"
-    _prompt_instant_preview
-    instant-zsh-pre $'%{\e[6 q%}'$_p_left "$_p_right"
-    zplug-load-locked
-    [ -f "$HOME/.local.zsh" ] && source "$HOME/.local.zsh"
-    instant-zsh-post
+  _zsh_plugins_missing=1
 fi
+
+# Completion init: reuse compiled dump when <24h old; rebuild silently (-i) otherwise
+zmodload -F zsh/datetime p:EPOCHSECONDS
+zmodload -F zsh/stat b:zstat
+autoload -Uz compinit
+_zcomp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+[[ -d $_zcomp_dir ]] || mkdir -p "$_zcomp_dir"
+_zcompdump="$_zcomp_dir/zcompdump"
+typeset -A _zcomp_st
+if zstat -H _zcomp_st -- "$_zcompdump" 2>/dev/null \
+  && (( EPOCHSECONDS - _zcomp_st[mtime] < 86400 )); then
+  compinit -C -d "$_zcompdump"
+else
+  compinit -i -d "$_zcompdump"
+  zcompile "$_zcompdump" 2>/dev/null
+fi
+unset _zcomp_dir _zcompdump _zcomp_st
+
+# Post-compinit completions (bashcompinit, jj)
+source "$DOTFILES/zsh/post_compinit.zsh"
+
+# zsh-syntax-highlighting must be sourced last, after widgets and compinit
+if [[ -f "$_zsh_plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ]]; then
+  source "$_zsh_plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+else
+  _zsh_plugins_missing=1
+fi
+
+if (( _zsh_plugins_missing )); then
+  print -u2 "zsh plugins not initialized; run \`$DOTFILES/install\` or \`git -C $DOTFILES submodule update --init\`"
+fi
+unset _zsh_plugins _zsh_plugins_missing
+
+[ -f "$HOME/.local.zsh" ] && source "$HOME/.local.zsh"
 
 [ -n "$PROFILE_ZSH" ] && source "$DOTFILES/zsh/stop-profiling.zsh" || true

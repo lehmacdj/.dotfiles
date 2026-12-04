@@ -1,19 +1,35 @@
 #!/bin/bash
 # shellcheck disable=1090
 
-if command -v fzf >/dev/null 2>&1; then
+_fzf_bin=""
+if [ -n "$ZSH_VERSION" ]; then
+  _fzf_bin="${commands[fzf]-}"
+else
+  _fzf_bin="$(command -v fzf 2>/dev/null || true)"
+fi
+
+if [ -n "$_fzf_bin" ]; then
   # Set the default fzf command
   export FZF_DEFAULT_COMMAND='rg --files'
   export FZF_CTRL_T_COMMAND='rg --files'
   export FZF_DEFAULT_OPTS='--multi --bind ctrl-a:select-all,ctrl-d:deselect-all,ctrl-t:toggle-all'
 
-  # setup completion + key bindings
+  # setup completion + key bindings (cached by fzf binary path/mtime)
   if [ -n "$BASH_VERSION" ]; then
-    source <(fzf --bash)
+    if declare -F _dotfiles_source_cached >/dev/null 2>&1; then
+      _dotfiles_source_cached "fzf-init.bash" "$_fzf_bin" "$_fzf_bin" --bash
+    else
+      source <("$_fzf_bin" --bash)
+    fi
   elif [ -n "$ZSH_VERSION" ]; then
-    source <(fzf --zsh)
+    if (( $+functions[_dotfiles_source_cached] )); then
+      _dotfiles_source_cached "fzf-init.zsh" "$_fzf_bin" "$_fzf_bin" --zsh
+    else
+      source <("$_fzf_bin" --zsh)
+    fi
   fi
 fi
+unset _fzf_bin
 
 __fzf_select_git__() {
   FZF_DEFAULT_COMMAND='git index-files --expand-parents' \

@@ -1,6 +1,9 @@
 # Use vi-mode
 bindkey -v
 
+# Ensure menuselect keymap exists before binding into it
+zmodload -i zsh/complist
+
 # S-tab to reverse scroll through completions
 bindkey -M menuselect '[Z' reverse-menu-complete
 

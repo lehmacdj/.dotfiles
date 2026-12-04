@@ -186,13 +186,14 @@ if [ -n "$DARWIN" ] && [ "$features" -ge 2 ]; then
     log 2 "Finished setting up macOS system keybindings"
 fi
 
-if ! [ -d "$HOME/.zplug" ]; then
-    log 1 ""
-    log 0 "Installing zsh plugin manager zplug..."
-
-    curl -sL --proto-redir -all,https \
-        'https://raw.githubusercontent.com/zplug/installer/408816a046d034f168efdf452acf2a4b544ad1bb/installer.zsh' \
-        | zsh
+if [ -f "$DOTFILES/.gitmodules" ]; then
+    if git -C "$DOTFILES" submodule status | grep -q '^-'; then
+        log 1 ""
+        log 0 "Initializing git submodules..."
+        git -C "$DOTFILES" submodule update --init
+    else
+        log 1 "Git submodules already initialized"
+    fi
 fi
 
 if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
