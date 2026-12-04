@@ -30,6 +30,8 @@ typeset -g _p_dur_seg=""
 
 typeset -gi _prompt_failed=0
 typeset -gi _prompt_cmd_ran=0
+typeset -gi _prompt_raw_status=0
+typeset -ga _prompt_raw_pipestatus=()
 typeset -g _prompt_last_mode=""
 
 typeset -g _prompt_cur_kind=""
@@ -39,9 +41,15 @@ typeset -g _prompt_cur_root=""
 typeset -gA _prompt_vcs_cache=()
 typeset -gA _prompt_jj_key_cache=()
 
-# Async zle -F state
+# Async zle -F state. If prompt.zsh is re-sourced while a refresh is in flight,
+# detach and close the previous worker fd before resetting state.
+if [[ -n ${_prompt_async_fd-} ]]; then
+  zle -F "$_prompt_async_fd" 2>/dev/null
+  exec {_prompt_async_fd}<&-
+fi
 typeset -g _prompt_async_fd=""
-typeset -gi _prompt_async_gen=0
+typeset -gi _prompt_async_gen=$(( ${_prompt_async_gen:-0} + 1 ))
+typeset -gi _prompt_async_pending=0
 
 # TTL caches for memory / battery (seconds)
 typeset -gF _prompt_mem_ts=0
@@ -85,12 +93,19 @@ _prompt_format_bookmarks() {
   fi
 
   local b1=$1
-  if (( ${#b1} > max )); then
-    REPLY="${b1[1,$((max - 1))]}…"
+  if (( $# == 1 )); then
+    if (( ${#b1} > max )); then
+      REPLY="${b1[1,$((max - 1))]}…"
+    else
+      REPLY=$b1
+    fi
     return
   fi
-  if (( $# == 1 )); then
-    REPLY=$b1
+
+  # With multiple bookmarks, if b1 alone leaves no room for ",…" (+2), truncate
+  # b1 directly to $max chars so the result never exceeds $_prompt_vcs_max_len.
+  if (( ${#b1} + 2 > max )); then
+    REPLY="${b1[1,$((max - 1))]}…"
     return
   fi
 
@@ -356,20 +371,21 @@ _prompt_async_worker() {
   emulate -L zsh
   local gen=$1 need_vcs=$2 kind=$3 root=$4 jj_key=$5
   local need_mem=$6 mem_total=$7 need_batt=$8
-  local payload="GEN	$gen"$'\n'
+  # NUL-delimited KEY\tVAL records so newlines in paths/names stay intact.
+  local payload="GEN	$gen"$'\0'
   local REPLY=""
 
   if (( need_vcs )); then
     if [[ $kind == jj ]]; then
       if _prompt_worker_jj "$root"; then
-        payload+="VCS_ROOT	$root"$'\n'
-        payload+="VCS_KEY	$jj_key"$'\n'
-        payload+="VCS_VAL	$REPLY"$'\n'
+        payload+="VCS_ROOT	$root"$'\0'
+        payload+="VCS_KEY	$jj_key"$'\0'
+        payload+="VCS_VAL	$REPLY"$'\0'
       fi
     elif [[ $kind == git ]]; then
       if _prompt_worker_git "$root"; then
-        payload+="VCS_ROOT	$root"$'\n'
-        payload+="VCS_VAL	$REPLY"$'\n'
+        payload+="VCS_ROOT	$root"$'\0'
+        payload+="VCS_VAL	$REPLY"$'\0'
       fi
     fi
   fi
@@ -377,13 +393,13 @@ _prompt_async_worker() {
   if (( need_mem )); then
     local _worker_mem_total=""
     _prompt_worker_mem "$mem_total"
-    [[ -n $_worker_mem_total ]] && payload+="MEM_TOTAL	$_worker_mem_total"$'\n'
-    payload+="MEM	$REPLY"$'\n'
+    [[ -n $_worker_mem_total ]] && payload+="MEM_TOTAL	$_worker_mem_total"$'\0'
+    payload+="MEM	$REPLY"$'\0'
   fi
 
   if (( need_batt )); then
     _prompt_worker_batt
-    payload+="BATT	$REPLY"$'\n'
+    payload+="BATT	$REPLY"$'\0'
   fi
 
   # Write entire response in one call so the zle -F callback reads it cleanly.
@@ -451,6 +467,7 @@ _prompt_update_dir() {
 #
 
 _prompt_async_cancel() {
+  _prompt_async_pending=0
   if [[ -n $_prompt_async_fd ]]; then
     zle -F "$_prompt_async_fd" 2>/dev/null
     # Redirections on exec persist in the shell. Close only the worker fd.
@@ -461,58 +478,62 @@ _prompt_async_cancel() {
 
 _prompt_async_cb() {
   emulate -L zsh
-  local fd=$1
-  local data=""
-  IFS= read -r -d '' -u "$fd" data
-
-  zle -F "$fd" 2>/dev/null
-  exec {fd}<&-
-  [[ $_prompt_async_fd == "$fd" ]] && _prompt_async_fd=""
-
-  local line key val
+  local fd=$1 REPLY=""
+  local rec key val
   local gen="" vcs_root="" vcs_key="" vcs_val=""
   local -i has_vcs=0 has_mem=0 has_batt=0
   local mem_val="" batt_val=""
 
-  for line in "${(@f)data}"; do
-    [[ $line == *$'\t'* ]] || continue
-    key=${line%%$'\t'*}
-    val=${line#*$'\t'}
+  while IFS= read -r -d '' -u "$fd" rec; do
+    [[ $rec == *$'\t'* ]] || continue
+    key=${rec%%$'\t'*}
+    val=${rec#*$'\t'}
     case $key in
-      GEN)      gen=$val ;;
-      VCS_ROOT) vcs_root=$val; has_vcs=1 ;;
-      VCS_KEY)  vcs_key=$val ;;
-      VCS_VAL)  vcs_val=$val ;;
+      GEN)       gen=$val ;;
+      VCS_ROOT)  vcs_root=$val; has_vcs=1 ;;
+      VCS_KEY)   vcs_key=$val ;;
+      VCS_VAL)   vcs_val=$val ;;
       MEM)       mem_val=$val; has_mem=1 ;;
       MEM_TOTAL) _prompt_mem_total=$val ;;
       BATT)      batt_val=$val; has_batt=1 ;;
     esac
   done
 
-  [[ $gen == "$_prompt_async_gen" ]] || return 0
+  zle -F "$fd" 2>/dev/null
+  exec {fd}<&-
+  [[ $_prompt_async_fd == "$fd" ]] && _prompt_async_fd=""
 
-  if (( has_vcs )); then
-    _prompt_vcs_cache[$vcs_root]=$vcs_val
-    [[ -n $vcs_key ]] && _prompt_jj_key_cache[$vcs_root]=$vcs_key
-    if [[ $vcs_root == "$_prompt_cur_root" ]]; then
-      _p_vcs_seg=$vcs_val
+  if [[ $gen == "$_prompt_async_gen" ]]; then
+    if (( has_vcs )); then
+      _prompt_vcs_cache[$vcs_root]=$vcs_val
+      [[ -n $vcs_key ]] && _prompt_jj_key_cache[$vcs_root]=$vcs_key
+      if [[ $vcs_root == "$_prompt_cur_root" ]]; then
+        _p_vcs_seg=$vcs_val
+      fi
+    fi
+
+    if (( has_mem )); then
+      _p_mem_seg=$mem_val
+      _prompt_mem_ts=$EPOCHREALTIME
+    fi
+
+    if (( has_batt )); then
+      _p_batt_seg=$batt_val
+      _prompt_batt_ts=$EPOCHREALTIME
+    fi
+
+    local old_right=$_p_right
+    _prompt_build_right
+    if [[ $_p_right != "$old_right" ]] && zle; then
+      zle reset-prompt
     fi
   fi
 
-  if (( has_mem )); then
-    _p_mem_seg=$mem_val
-    _prompt_mem_ts=$EPOCHREALTIME
-  fi
-
-  if (( has_batt )); then
-    _p_batt_seg=$batt_val
-    _prompt_batt_ts=$EPOCHREALTIME
-  fi
-
-  local old_right=$_p_right
-  _prompt_build_right
-  if [[ $_p_right != "$old_right" ]] && zle; then
-    zle reset-prompt
+  # Coalesce any refreshes requested while this worker was in flight into one
+  # follow-up scan so at most one worker runs at a time.
+  if (( _prompt_async_pending )); then
+    _prompt_async_pending=0
+    _prompt_async_maybe
   fi
 }
 
@@ -567,7 +588,13 @@ _prompt_async_maybe() {
 
   (( need_vcs || need_mem || need_batt )) || return 0
 
-  _prompt_async_cancel
+  # Keep at most one background worker in flight; schedule one follow-up if
+  # another refresh is needed while the current worker is still running.
+  if [[ -n $_prompt_async_fd ]]; then
+    _prompt_async_pending=1
+    return 0
+  fi
+
   (( _prompt_async_gen++ ))
 
   local fd
@@ -594,11 +621,14 @@ _prompt_preexec() {
 }
 
 _prompt_precmd() {
-  # MUST capture $pipestatus first before any command (even `local`) resets it.
-  local -a pipe_statuses=(${pipestatus[@]})
-  local -i last_status=${pipe_statuses[-1]:-0}
+  # MUST capture both $? and $pipestatus in one simple assignment before any
+  # command (even `local` or `emulate`) runs and resets them.
+  _prompt_raw_status=$? _prompt_raw_pipestatus=(${pipestatus[@]})
 
   emulate -L zsh
+  local REPLY=""
+  local -i last_status=$_prompt_raw_status
+  local -a pipe_statuses=("${_prompt_raw_pipestatus[@]}")
 
   # Jobs
   local -i njobs=${#jobstates}
@@ -610,33 +640,35 @@ _prompt_precmd() {
     _p_jobs_seg=""
   fi
 
-  # Exit status / pipestatus and command duration (only when a command ran)
+  # Exit status / pipestatus and command duration (only when a command ran).
+  # Only inspect $pipestatus when its last element matches $?; otherwise the
+  # command was negated (`! cmd`) or did not update $pipestatus (e.g. `x=1`),
+  # so $? is authoritative.
   _prompt_failed=0
   _p_status_seg=""
   _p_dur_seg=""
 
   if (( _prompt_cmd_ran )); then
-    local -i s
-    for s in "${pipe_statuses[@]}"; do
-      if (( s != 0 )); then
-        _prompt_failed=1
-        break
-      fi
-    done
-
-    if (( _prompt_failed )); then
-      if (( ${#pipe_statuses} > 1 )); then
+    if (( ${#pipe_statuses} > 1 && last_status == pipe_statuses[-1] )); then
+      local -i s
+      for s in "${pipe_statuses[@]}"; do
+        if (( s != 0 )); then
+          _prompt_failed=1
+          break
+        fi
+      done
+      if (( _prompt_failed )); then
         _p_status_seg="%B%F{red}${(j:|:)pipe_statuses}%f%b "
-      else
-        _p_status_seg="%B%F{red}${last_status}%f%b "
       fi
+    elif (( last_status != 0 )); then
+      _prompt_failed=1
+      _p_status_seg="%B%F{red}${last_status}%f%b "
     fi
 
     if (( ${+_prompt_cmd_start} )); then
       local -F elapsed=$(( EPOCHREALTIME - _prompt_cmd_start ))
       if (( elapsed >= 2.0 )); then
         local -i secs=$(( elapsed ))
-        local REPLY=""
         _prompt_format_duration "$secs"
         _p_dur_seg="took %B%F{yellow}${REPLY}%f%b "
       fi

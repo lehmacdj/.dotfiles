@@ -6,22 +6,35 @@
 declare -F format_path >/dev/null 2>&1 || source "$DOTFILES/shell/format-path.sh"
 
 _bash_prompt_update() {
-  local -a pipe_statuses=("${PIPESTATUS[@]}")
-  local last_status="${pipe_statuses[${#pipe_statuses[@]}-1]}"
+  # Capture both $? and PIPESTATUS in one statement before anything resets them.
+  local last_status=$? pipe_statuses=("${PIPESTATUS[@]}")
 
-  local failed=0 s
-  for s in "${pipe_statuses[@]}"; do
-    if (( s != 0 )); then
-      failed=1
-      break
-    fi
-  done
-
+  local failed=0 status_seg=""
   local c_reset=$'\\[\033[0m\\]'
   local c_bold_blue=$'\\[\033[1;34m\\]'
   local c_bold_red=$'\\[\033[1;31m\\]'
   local c_bold_green=$'\\[\033[1;32m\\]'
   local c_bold_yellow=$'\\[\033[1;33m\\]'
+
+  # Only inspect PIPESTATUS when its last element matches $?; otherwise the
+  # command was negated (`! cmd`), so $? is authoritative.
+  local npipe=${#pipe_statuses[@]}
+  if (( npipe > 1 && last_status == pipe_statuses[npipe - 1] )); then
+    local s
+    for s in "${pipe_statuses[@]}"; do
+      if (( s != 0 )); then
+        failed=1
+        break
+      fi
+    done
+    if (( failed )); then
+      local IFS='|'
+      status_seg="${c_bold_red}${pipe_statuses[*]}${c_reset} "
+    fi
+  elif (( last_status != 0 )); then
+    failed=1
+    status_seg="${c_bold_red}${last_status}${c_reset} "
+  fi
 
   # Jobs
   local jobs_seg=""
@@ -53,17 +66,6 @@ _bash_prompt_update() {
     dir_seg="${c_bold_red}\\u${c_reset}:${dir_seg}"
   fi
 
-  # Exit status / pipestatus
-  local status_seg=""
-  if (( failed )); then
-    if (( ${#pipe_statuses[@]} > 1 )); then
-      local IFS='|'
-      status_seg="${c_bold_red}${pipe_statuses[*]}${c_reset} "
-    else
-      status_seg="${c_bold_red}${last_status}${c_reset} "
-    fi
-  fi
-
   # Prompt character
   local char_seg
   if (( failed )); then
@@ -88,9 +90,12 @@ function put_pwd_in_titles() {
 }
 
 # PROMPT_COMMAND runs just before displaying the prompt; _bash_prompt_update
-# must run first so it captures PIPESTATUS before anything else runs.
-if [[ -z "${PROMPT_COMMAND-}" ]]; then
-  PROMPT_COMMAND="_bash_prompt_update; put_pwd_in_titles"
-else
-  PROMPT_COMMAND="_bash_prompt_update; put_pwd_in_titles; $PROMPT_COMMAND"
+# must run first so it captures $? and PIPESTATUS before anything else runs.
+# Guard against duplicating hooks when bash/ui.bash is sourced more than once.
+if [[ ";${PROMPT_COMMAND-};" != *"_bash_prompt_update"* ]]; then
+  if [[ -z "${PROMPT_COMMAND-}" ]]; then
+    PROMPT_COMMAND="_bash_prompt_update; put_pwd_in_titles"
+  else
+    PROMPT_COMMAND="_bash_prompt_update; put_pwd_in_titles; $PROMPT_COMMAND"
+  fi
 fi
