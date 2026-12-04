@@ -114,6 +114,25 @@ function linkfiles () {
     done
 }
 
+function prune_skill_links () {
+    local source_dir="$DOTFILES/llm/skills"
+    [ -d "$source_dir" ] && [ -x "$source_dir" ] || return 0
+
+    local skill_dir link expected
+    for skill_dir in "$@"; do
+        for link in "$skill_dir"/*; do
+            [ -L "$link" ] || continue
+            expected="$source_dir/${link##*/}"
+            [ ! -e "$expected" ] && [ ! -L "$expected" ] || continue
+            # The final dot prevents command substitution from trimming newlines.
+            [ "$(readlink -n "$link" && printf '.')" = "$expected." ] || continue
+            if rm "$link"; then
+                log 0 "Removed stale skill symlink $link"
+            fi
+        done
+    done
+}
+
 if [ "$features" -ge 1 ]; then
     log 1 ""
     log 0 "Creating symlinks..."
@@ -163,6 +182,9 @@ if [ "$features" -ge 1 ]; then
     mkdir -p "$HOME/.claude/skills" \
              "$HOME/.codex/skills" \
              "$HOME/.gemini/skills"
+    prune_skill_links "$HOME/.claude/skills" \
+                      "$HOME/.codex/skills" \
+                      "$HOME/.gemini/skills"
     function claude_skill_mapper { echo "$HOME/.claude/skills/$1"; }
     function codex_skill_mapper { echo "$HOME/.codex/skills/$1"; }
     function gemini_skill_mapper { echo "$HOME/.gemini/skills/$1"; }
