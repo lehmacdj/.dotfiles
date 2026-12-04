@@ -750,5 +750,11 @@ fi
 
 # Keep PROMPT and PROMPT2 constant so Kitty's OSC 133 marks survive redraws.
 PROMPT='${_p_left}'
-RPROMPT='${_p_right}'
+if [[ $TERM == xterm-kitty ]]; then
+  # Tag RPROMPT with an invisible underline color (underline stays off) so
+  # kitty's scrollback_no_rprompt.py kitten can strip it cleanly.
+  RPROMPT=$'%{\e[58:2:1:2:3m%}${_p_right}%{\e[59m%}'
+else
+  RPROMPT='${_p_right}'
+fi
 PROMPT2='%F{8}∙%f '
