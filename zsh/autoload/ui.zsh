@@ -24,92 +24,14 @@ if [[ -z "${KITTY_PID-}" ]] \
   _term_title_prefix="${HOST%%.*}: "
 fi
 
+(( $+functions[format_path] )) || source "$DOTFILES/shell/format-path.sh"
+
 _set_term_title() {
   local title="${_term_title_prefix}${(V)1}"
   if (( $+_ksi_fd )); then
     builtin print -rnu $_ksi_fd -- $'\e]2;'"${title}"$'\a'
   elif [[ -t 1 ]]; then
     builtin print -rn -- $'\e]2;'"${title}"$'\a'
-  fi
-}
-
-_format_title_segments() {
-  local max=$1
-  shift
-  if (( $# <= max )); then
-    REPLY="${(j:/:)@}"
-  else
-    REPLY="…/${(j:/:)@[-$max,-1]}"
-  fi
-}
-
-# Format a path for the terminal title.
-# Parallel implementations exist in nvim.symconfig/lua/my/title.lua (vim title)
-# and bin/format-path (prompts/statuslines) - consider unifying in the future.
-_format_title_path() {
-  emulate -L zsh
-  local p="${1:-$PWD}"
-  local home="$HOME"
-
-  # Special case for wiki (resolve symlinks so ~/wiki -> iCloud wiki matches)
-  local real="${p:A}" home_real="${home:A}"
-  if [[ "$real" == "$home_real"/* ]]; then
-    local -a real_home_segs=(${(s:/:)${real#"$home_real"/}})
-    if [[ "${real_home_segs[4]-}" == "wiki" ]]; then
-      REPLY="📝 wiki ✨"
-      return 0
-    fi
-  fi
-
-  # Find nearest VCS root (.git or .jj; -e handles worktree/submodule .git files)
-  local dir="$p" vcs_root=""
-  while [[ "$dir" != "/" && -n "$dir" ]]; do
-    if [[ -e "$dir/.git" || -e "$dir/.jj" ]]; then
-      vcs_root="$dir"
-      break
-    fi
-    dir="${dir:h}"
-  done
-
-  if [[ -n "$vcs_root" ]]; then
-    local repo_dir="${vcs_root:t}"
-    local prefix="…/"
-    [[ "${vcs_root:h}" == "$home" ]] && prefix="~/"
-    local subpath="${p#"$vcs_root"}"
-    subpath="${subpath#/}"
-    if [[ -n "$subpath" ]]; then
-      local -a repo_segs=(${(s:/:)subpath})
-      _format_title_segments 3 "${repo_segs[@]}"
-      REPLY="${prefix}${repo_dir}▶︎${REPLY}"
-    else
-      REPLY="${prefix}${repo_dir}"
-    fi
-    return 0
-  fi
-
-  # Home-relative if <= 4 segments under $HOME
-  if [[ "$p" == "$home" ]]; then
-    REPLY="~"
-    return 0
-  elif [[ "$p" == "$home"/* ]]; then
-    local home_sub="${p#"$home"/}"
-    local -a home_segs=(${(s:/:)home_sub})
-    if (( ${#home_segs} <= 4 )); then
-      REPLY="~/${home_sub}"
-      return 0
-    fi
-  fi
-
-  # Absolute path if <= 4 segments, otherwise ellipsis + last 4 segments
-  if [[ "$p" == "/" ]]; then
-    REPLY="/"
-    return 0
-  fi
-  local -a abs_segs=(${(s:/:)p})
-  if (( ${#abs_segs} <= 4 )); then
-    REPLY="/${(j:/:)abs_segs}"
-  else
-    _format_title_segments 4 "${abs_segs[@]}"
   fi
 }
 
@@ -175,7 +97,7 @@ _resolve_fg_job() {
 
 _term_title_precmd() {
   local REPLY
-  _format_title_path "$PWD"
+  format_path "$PWD"
   _set_term_title "$REPLY"
 }
 

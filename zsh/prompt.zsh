@@ -129,30 +129,10 @@ _prompt_jj() {
 }
 
 _prompt_dir() {
-  # Use shared format-path script
-  local formatted
-  formatted=$("$DOTFILES/bin/format-path" "$PWD")
-
-  # Check if it contains | marker (meaning it's a VCS path)
-  if [[ "$formatted" == *"|"* ]]; then
-    # Split on | marker: before is path prefix (~/), after is repo+subpath
-    local path_prefix="${formatted%%|*}"
-    local repo_part="${formatted#*|}"
-
-    # Check if repo_part contains / (has subpath)
-    if [[ "$repo_part" == *"/"* ]]; then
-      local repo_name="${repo_part%%/*}"
-      local subpath="${repo_part#*/}"
-      # Path prefix blue, repo name pink, slash and subpath blue
-      print -n "%B%F{blue}${path_prefix}%f%F{magenta}${repo_name}%f%F{blue}/${subpath}%f%b "
-    else
-      # At repo root, no subpath
-      print -n "%B%F{blue}${path_prefix}%f%F{magenta}${repo_part}%f%b "
-    fi
-  else
-    # No VCS, just blue
-    print -n "%B%F{blue}${formatted}%f%b "
-  fi
+  (( $+functions[format_path] )) || source "$DOTFILES/shell/format-path.sh"
+  local REPLY
+  format_path --color=zsh "$PWD"
+  print -n -- "${REPLY} "
 }
 
 _prompt_memory() {

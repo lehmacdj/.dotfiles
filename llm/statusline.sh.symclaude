@@ -29,9 +29,6 @@ ctx_pct="${fields[4]}"
 five="${fields[5]}"
 seven="${fields[6]}"
 
-bold=$'\033[1m'
-blue=$'\033[34m'
-magenta=$'\033[35m'
 yellow=$'\033[33m'
 red=$'\033[31m'
 reset=$'\033[0m'
@@ -45,23 +42,10 @@ color_for() {
 }
 
 # --- directory -------------------------------------------------------------
-# format-path emits a `|` marker between the path prefix and the repo name so
-# the two can be colored differently. Mirror the zsh prompt (_prompt_dir in
-# zsh/prompt.zsh): bold throughout, prefix blue, repo name magenta, subpath blue.
-formatted="$("$HOME/.dotfiles/bin/format-path" "$cwd")"
-if [[ "$formatted" == *"|"* ]]; then
-  prefix="${formatted%%|*}"
-  repo_part="${formatted#*|}"
-  if [[ "$repo_part" == *"/"* ]]; then
-    repo_name="${repo_part%%/*}"
-    subpath="${repo_part#*/}"
-    dir="${bold}${blue}${prefix}${magenta}${repo_name}${blue}/${subpath}${reset}"
-  else
-    dir="${bold}${blue}${prefix}${magenta}${repo_part}${reset}"
-  fi
-else
-  dir="${bold}${blue}${formatted}${reset}"
-fi
+# shellcheck source=../shell/format-path.sh
+source "$HOME/.dotfiles/shell/format-path.sh"
+format_path --color=ansi "$cwd"
+dir="$REPLY"
 
 # --- context usage (e.g. 45k/256k 18%) -------------------------------------
 # total_input_tokens is the input-only count Claude Code uses for used_percentage.

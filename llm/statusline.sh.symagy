@@ -53,9 +53,6 @@ cycle_mode="${fields[8]}"
 vim_mode="${fields[9]}"
 term_width="${fields[10]}"
 
-bold=$'\033[1m'
-blue=$'\033[34m'
-magenta=$'\033[35m'
 yellow=$'\033[33m'
 red=$'\033[31m'
 reset=$'\033[0m'
@@ -69,23 +66,10 @@ color_for() {
 }
 
 # --- directory -------------------------------------------------------------
-# format-path emits a `|` marker between the path prefix and the repo name so
-# the two can be colored differently. Mirror the zsh prompt (_prompt_dir in
-# zsh/prompt.zsh): bold throughout, prefix blue, repo name magenta, subpath blue.
-formatted="$("$HOME/.dotfiles/bin/format-path" "$cwd")"
-if [[ "$formatted" == *"|"* ]]; then
-  prefix="${formatted%%|*}"
-  repo_part="${formatted#*|}"
-  if [[ "$repo_part" == *"/"* ]]; then
-    repo_name="${repo_part%%/*}"
-    subpath="${repo_part#*/}"
-    dir="${bold}${blue}${prefix}${magenta}${repo_name}${blue}/${subpath}${reset}"
-  else
-    dir="${bold}${blue}${prefix}${magenta}${repo_part}${reset}"
-  fi
-else
-  dir="${bold}${blue}${formatted}${reset}"
-fi
+# shellcheck source=../shell/format-path.sh
+source "$HOME/.dotfiles/shell/format-path.sh"
+format_path --color=ansi "$cwd"
+dir="$REPLY"
 
 # --- context usage (e.g. 149k/1049k 14%) -----------------------------------
 fmt_k() { printf '%dk' $(( (${1:-0} + 500) / 1000 )); }

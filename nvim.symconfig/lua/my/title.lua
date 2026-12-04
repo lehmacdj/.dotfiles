@@ -1,5 +1,5 @@
--- NOTE: Parallel implementations exist in bin/format-path (for prompts and
--- statuslines) and zsh/autoload/ui.zsh (for terminal titles).
+-- NOTE: There's a parallel shell implementation in shell/format-path.sh
+-- (used by bin/format-path, zsh titles/prompt, and Claude/Agy statuslines).
 -- Consider unifying these implementations in the future.
 
 local M = {}
