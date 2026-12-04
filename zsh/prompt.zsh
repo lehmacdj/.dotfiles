@@ -135,13 +135,14 @@ _prompt_format_bookmarks() {
 _prompt_format_vcs() {
   emulate -L zsh
   local label=$1 flags=$2
+  local -i conflict=${3:-0}
   label=${label//\%/%%}
-  if [[ -n $label && -n $flags ]]; then
-    REPLY="%B%F{magenta}${label}%f%F{yellow}${flags}%f%b "
-  elif [[ -n $label ]]; then
-    REPLY="%B%F{magenta}${label}%f%b "
-  elif [[ -n $flags ]]; then
-    REPLY="%B%F{yellow}${flags}%f%b "
+  local out=""
+  [[ -n $label ]] && out+="%F{magenta}${label}%f"
+  [[ -n $flags ]] && out+="%F{yellow}${flags}%f"
+  (( conflict )) && out+="%F{red}!%f"
+  if [[ -n $out ]]; then
+    REPLY="%B${out}%b "
   else
     REPLY=""
   fi
@@ -196,12 +197,13 @@ _prompt_jj_key() {
 _prompt_worker_jj() {
   emulate -L zsh
   local root=$1 out line
-  local -i dirty=0 unpushed=0
+  local -i dirty=0 unpushed=0 conflict=0
   local -a bookmarks=()
 
   # Uses shared `tug_from()` and `format_bookmark_name(commit, bookmark)`
   # from jj.symconfig/config.toml; falls back to alias-free query if unavailable.
   local tmpl='if(current_working_copy && !empty, "D\n")'
+  tmpl+=' ++ if(current_working_copy && conflict, "C\n")'
   tmpl+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
   tmpl+=' ++ if(self.contained_in("tug_from()"), local_bookmarks.map(|b| "B:" ++ format_bookmark_name(self, b) ++ "\n").join(""))'
 
@@ -210,6 +212,7 @@ _prompt_worker_jj() {
       -r '@ | tracked_remote_bookmarks() | tug_from()' \
       -T "$tmpl" 2>/dev/null); then
     local fb='if(current_working_copy && !empty, "D\n")'
+    fb+=' ++ if(current_working_copy && conflict, "C\n")'
     fb+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
     fb+=' ++ if(self.contained_in("heads(::@ & bookmarks())"), local_bookmarks.map(|b| "B:" ++ b.name() ++ "\n").join(""))'
     out=$(jj --no-pager --ignore-working-copy --color=never -R "$root" \
@@ -220,6 +223,7 @@ _prompt_worker_jj() {
 
   for line in "${(@f)out}"; do
     case $line in
+      C)   conflict=1 ;;
       D)   dirty=1 ;;
       U)   unpushed=1 ;;
       B:*) bookmarks+=("${line#B:}") ;;
@@ -233,14 +237,14 @@ _prompt_worker_jj() {
   local REPLY_BM=""
   _prompt_format_bookmarks "${bookmarks[@]}"
   REPLY_BM=$REPLY
-  _prompt_format_vcs "$REPLY_BM" "$flags"
+  _prompt_format_vcs "$REPLY_BM" "$flags" "$conflict"
 }
 
 _prompt_worker_git() {
   emulate -L zsh
   local root=$1 out line
   local branch="" oid=""
-  local -i dirty=0 unpushed=0
+  local -i dirty=0 unpushed=0 conflict=0
 
   out=$(git -C "$root" --no-optional-locks \
     status --porcelain=v2 --branch 2>/dev/null) || { REPLY=""; return 1; }
@@ -258,7 +262,11 @@ _prompt_worker_git() {
         local ahead=${ab%% *}
         (( ahead > 0 )) && unpushed=1
         ;;
-      "1 "*|"2 "*|"u "*|"? "*)
+      "u "*)
+        conflict=1
+        dirty=1
+        ;;
+      "1 "*|"2 "*|"? "*)
         dirty=1
         ;;
     esac
@@ -284,7 +292,7 @@ _prompt_worker_git() {
   local flags=""
   (( dirty )) && flags+="+"
   (( unpushed )) && flags+="*"
-  _prompt_format_vcs "$branch" "$flags"
+  _prompt_format_vcs "$branch" "$flags" "$conflict"
 }
 
 _prompt_worker_mem() {
