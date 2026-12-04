@@ -1,4 +1,5 @@
--- NOTE: There's a parallel implementation in bin/format-path for the zsh prompt.
+-- NOTE: Parallel implementations exist in bin/format-path (for prompts and
+-- statuslines) and zsh/autoload/ui.zsh (for terminal titles).
 -- Consider unifying these implementations in the future.
 
 local M = {}

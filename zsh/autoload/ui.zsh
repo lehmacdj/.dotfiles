@@ -43,7 +43,9 @@ _format_title_segments() {
   fi
 }
 
-# Format a path for the terminal title, matching nvim.symconfig/lua/my/title.lua
+# Format a path for the terminal title.
+# Parallel implementations exist in nvim.symconfig/lua/my/title.lua (vim title)
+# and bin/format-path (prompts/statuslines) - consider unifying in the future.
 _format_title_path() {
   emulate -L zsh
   local p="${1:-$PWD}"
