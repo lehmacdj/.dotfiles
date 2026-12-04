@@ -1,228 +1,713 @@
-# Custom async zsh prompt
-# Replaces starship with native zsh implementation
+# Native async zsh prompt.
+# Replaces starship with zero-fork prompt redraws, zstat-based VCS caching,
+# and zle -F async updates.
+#
+# Shared definitions:
+# - Path formatting: shell/format-path.sh (parallel: nvim.symconfig/lua/my/title.lua)
+# - jj revset/template aliases `tug_from()` and `format_bookmark_name(commit, bookmark)`:
+#   jj.symconfig/config.toml (also used by bin/jj-tug)
+
+zmodload -F zsh/datetime p:EPOCHREALTIME
+zmodload -F zsh/parameter p:jobstates
+zmodload -F zsh/stat b:zstat
+
+autoload -Uz add-zsh-hook add-zle-hook-widget
 
 #
-# === Configuration ===
+# === State ===
 #
 
-typeset -g _PROMPT_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zsh-prompt"
-typeset -g _PROMPT_ASYNC_FILE="$_PROMPT_CACHE_DIR/async-$$"
-typeset -g _prompt_jj_status=""
-typeset -g _prompt_last_exit=0
-typeset -g _prompt_async_pid=""
+typeset -g _p_left=""
+typeset -g _p_right=""
+typeset -g _p_jobs_seg=""
+typeset -g _p_status_seg=""
+typeset -g _p_char_seg=""
+typeset -g _p_dir_seg=""
+typeset -g _p_vcs_seg=""
+typeset -g _p_mem_seg=""
+typeset -g _p_batt_seg=""
+typeset -g _p_dur_seg=""
 
-# Ensure cache directory exists
-[[ -d "$_PROMPT_CACHE_DIR" ]] || mkdir -p "$_PROMPT_CACHE_DIR"
+typeset -gi _prompt_failed=0
+typeset -gi _prompt_cmd_ran=0
+typeset -g _prompt_last_mode=""
+
+typeset -g _prompt_cur_kind=""
+typeset -g _prompt_cur_root=""
+
+# Per-repo VCS caches (in-memory, keyed by resolved repo root)
+typeset -gA _prompt_vcs_cache=()
+typeset -gA _prompt_jj_key_cache=()
+
+# Async zle -F state
+typeset -g _prompt_async_fd=""
+typeset -gi _prompt_async_gen=0
+
+# TTL caches for memory / battery (seconds)
+typeset -gF _prompt_mem_ts=0
+typeset -gF _prompt_batt_ts=0
+typeset -gi _prompt_mem_ttl=15
+typeset -gi _prompt_batt_ttl=30
+typeset -g _prompt_mem_total=""
+
+# Max width for formatted bookmark / branch names
+typeset -gi _prompt_vcs_max_len=24
 
 #
-# === Signal Handler for Async Updates ===
+# === Formatting Helpers ===
 #
 
-TRAPUSR1() {
-  # Read async result if available
-  if [[ -f "$_PROMPT_ASYNC_FILE" ]]; then
-    _prompt_jj_status="$(<$_PROMPT_ASYNC_FILE)"
-    rm -f "$_PROMPT_ASYNC_FILE"
-  fi
-  # Reset prompt if zle is active
-  zle && zle reset-prompt
+_prompt_format_duration() {
+  emulate -L zsh
+  local -i secs=$1
+  local -i d=$(( secs / 86400 ))
+  local -i h=$(( (secs % 86400) / 3600 ))
+  local -i m=$(( (secs % 3600) / 60 ))
+  local -i s=$(( secs % 60 ))
+  local out=""
+  (( d )) && out+="${d}d"
+  (( h )) && out+="${h}h"
+  (( m )) && out+="${m}m"
+  (( s || !d && !h && !m )) && out+="${s}s"
+  REPLY=$out
 }
 
-# Widget to refresh prompt - can be called via zle
-_prompt_refresh_widget() {
-  if [[ -f "$_PROMPT_ASYNC_FILE" ]]; then
-    _prompt_jj_status="$(<$_PROMPT_ASYNC_FILE)"
-    rm -f "$_PROMPT_ASYNC_FILE"
-  fi
-  zle reset-prompt
-}
-zle -N _prompt_refresh_widget
-
-#
-# === Async Worker for jj Status ===
-#
-
-_prompt_start_async() {
-  # Kill any existing background worker
-  if [[ -n "$_prompt_async_pid" ]]; then
-    kill "$_prompt_async_pid" 2>/dev/null
+# Join bookmark names with "," up to $_prompt_vcs_max_len chars.
+# Truncates at a "," boundary with ",…" when multiple bookmarks overflow;
+# if the first/only bookmark itself exceeds the limit, truncates it directly
+# to $_prompt_vcs_max_len chars with "…" (no comma).
+_prompt_format_bookmarks() {
+  emulate -L zsh
+  local -i max=$_prompt_vcs_max_len
+  if (( $# == 0 )); then
+    REPLY=""
+    return
   fi
 
-  # Clear previous jj status
-  _prompt_jj_status=""
+  local b1=$1
+  if (( ${#b1} > max )); then
+    REPLY="${b1[1,$((max - 1))]}…"
+    return
+  fi
+  if (( $# == 1 )); then
+    REPLY=$b1
+    return
+  fi
 
-  # Capture variables before subshell (subshell inherits but can't use typeset -g)
-  local ppid=$$
-  local async_file="$_PROMPT_ASYNC_FILE"
-
-  # Start background worker as inline subshell (disowned to suppress job messages)
-  {
-    local result=""
-
-    # Check if we're in a jj repo
-    if jj root --ignore-working-copy >/dev/null 2>&1; then
-      # Check for uncommitted changes in working copy
-      if jj status --ignore-working-copy 2>/dev/null | grep -q '^Working copy changes'; then
-        result+="+"
+  local out=$b1 b
+  local -i i
+  for (( i = 2; i <= $#; i++ )); do
+    b=$argv[i]
+    if (( i < $# )); then
+      # Leave room for ",…" (+2) if more bookmarks follow
+      if (( ${#out} + 1 + ${#b} + 2 <= max )); then
+        out+=",$b"
+      else
+        out+=",…"
+        break
       fi
+    else
+      if (( ${#out} + 1 + ${#b} <= max )); then
+        out+=",$b"
+      else
+        out+=",…"
+      fi
+    fi
+  done
+  REPLY=$out
+}
 
-      # Check for unpushed bookmarks (local bookmarks ahead of tracked remotes)
-      # Lines without '@' are local-only or ahead of remote
-      local unpushed
-      unpushed=$(jj bookmark list --tracked 2>/dev/null | grep -v '^ *@' | grep -v '^$' | head -1)
-      if [[ -n "$unpushed" ]]; then
-        # Verify it's actually ahead (has a line without @origin match)
-        if jj bookmark list --tracked 2>/dev/null | awk '
-          /^[^ ]/ { name=$1; local_rev=$2 }
-          /^ *@/ { if ($2 != local_rev) { found=1; exit } }
-          END { exit !found }
-        ' 2>/dev/null; then
-          result+="*"
-        fi
+_prompt_format_vcs() {
+  emulate -L zsh
+  local label=$1 flags=$2
+  label=${label//\%/%%}
+  if [[ -n $label && -n $flags ]]; then
+    REPLY="%B%F{magenta}${label}%f%F{yellow}${flags}%f%b "
+  elif [[ -n $label ]]; then
+    REPLY="%B%F{magenta}${label}%f%b "
+  elif [[ -n $flags ]]; then
+    REPLY="%B%F{yellow}${flags}%f%b "
+  else
+    REPLY=""
+  fi
+}
+
+#
+# === VCS Detection & Fingerprinting (Zero-Fork) ===
+#
+
+# Sets reply=(jj|git <root>) for the nearest enclosing repo; fails if none.
+# Checks .jj before .git at each directory so colocated repos use jj while a
+# plain git submodule inside a jj repo uses git.
+_prompt_vcs_root() {
+  emulate -L zsh
+  local d=${1:A}
+  while :; do
+    if [[ -d $d/.jj ]]; then
+      reply=(jj "$d")
+      return 0
+    elif [[ -e $d/.git ]]; then
+      reply=(git "$d")
+      return 0
+    fi
+    [[ $d == / ]] && return 1
+    d=${d:h}
+  done
+}
+
+# Sets REPLY to a fingerprint that changes on any jj operation or checkout
+# change (op_heads/heads IDs + working_copy/checkout inode/mtime).
+# Mirrors the zstat approach in zsh/autoload/jj-submodule-check.zsh.
+_prompt_jj_key() {
+  emulate -L zsh
+  local root=$1 repo=$1/.jj/repo
+  if [[ -f $repo ]]; then
+    { IFS= read -r repo || [[ -n $repo ]]; } <"$repo" 2>/dev/null || return 1
+    [[ $repo == /* ]] || repo=$root/.jj/$repo
+  fi
+  local -A st
+  local ck="-"
+  if zstat -H st -- "$root/.jj/working_copy/checkout" 2>/dev/null; then
+    ck="$st[inode].$st[mtime]"
+  fi
+  local -a ops=($repo/op_heads/heads/*(N:t))
+  REPLY="$ck ${(j:,:)ops}"
+}
+
+#
+# === Async Worker Calculations (Run in Background Subshell) ===
+#
+
+_prompt_worker_jj() {
+  emulate -L zsh
+  local root=$1 out line
+  local -i dirty=0 unpushed=0
+  local -a bookmarks=()
+
+  # Uses shared `tug_from()` and `format_bookmark_name(commit, bookmark)`
+  # from jj.symconfig/config.toml; falls back to alias-free query if unavailable.
+  local tmpl='if(current_working_copy && !empty, "D\n")'
+  tmpl+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
+  tmpl+=' ++ if(self.contained_in("tug_from()"), local_bookmarks.map(|b| "B:" ++ format_bookmark_name(self, b) ++ "\n").join(""))'
+
+  if ! out=$(jj --no-pager --ignore-working-copy --color=never -R "$root" \
+      log --no-graph \
+      -r '@ | tracked_remote_bookmarks() | tug_from()' \
+      -T "$tmpl" 2>/dev/null); then
+    local fb='if(current_working_copy && !empty, "D\n")'
+    fb+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
+    fb+=' ++ if(self.contained_in("heads(::@ & bookmarks())"), local_bookmarks.map(|b| "B:" ++ b.name() ++ "\n").join(""))'
+    out=$(jj --no-pager --ignore-working-copy --color=never -R "$root" \
+      log --no-graph \
+      -r '@ | tracked_remote_bookmarks() | heads(::@ & bookmarks())' \
+      -T "$fb" 2>/dev/null) || { REPLY=""; return 1; }
+  fi
+
+  for line in "${(@f)out}"; do
+    case $line in
+      D)   dirty=1 ;;
+      U)   unpushed=1 ;;
+      B:*) bookmarks+=("${line#B:}") ;;
+    esac
+  done
+
+  local flags=""
+  (( dirty )) && flags+="+"
+  (( unpushed )) && flags+="*"
+
+  local REPLY_BM=""
+  _prompt_format_bookmarks "${bookmarks[@]}"
+  REPLY_BM=$REPLY
+  _prompt_format_vcs "$REPLY_BM" "$flags"
+}
+
+_prompt_worker_git() {
+  emulate -L zsh
+  local root=$1 out line
+  local branch="" oid=""
+  local -i dirty=0 unpushed=0
+
+  out=$(git -C "$root" --no-optional-locks \
+    status --porcelain=v2 --branch 2>/dev/null) || { REPLY=""; return 1; }
+
+  for line in "${(@f)out}"; do
+    case $line in
+      "# branch.head "*)
+        branch=${line#\# branch.head }
+        ;;
+      "# branch.oid "*)
+        oid=${line#\# branch.oid }
+        ;;
+      "# branch.ab "*)
+        local ab=${line#\# branch.ab +}
+        local ahead=${ab%% *}
+        (( ahead > 0 )) && unpushed=1
+        ;;
+      "1 "*|"2 "*|"u "*|"? "*)
+        dirty=1
+        ;;
+    esac
+  done
+
+  if [[ $branch == "(detached)" ]]; then
+    local tag
+    if tag=$(git -C "$root" --no-optional-locks \
+        describe --tags --exact-match HEAD 2>/dev/null) && [[ -n $tag ]]; then
+      branch="@$tag"
+    elif [[ -n $oid && $oid != "(initial)" ]]; then
+      branch=${oid[1,7]}
+    else
+      branch=""
+    fi
+  fi
+
+  local -i max=$_prompt_vcs_max_len
+  if (( ${#branch} > max )); then
+    branch="${branch[1,$((max - 1))]}…"
+  fi
+
+  local flags=""
+  (( dirty )) && flags+="+"
+  (( unpushed )) && flags+="*"
+  _prompt_format_vcs "$branch" "$flags"
+}
+
+_prompt_worker_mem() {
+  emulate -L zsh
+  REPLY=""
+  _worker_mem_total=""
+  local -i used_pct=0
+
+  if [[ $OSTYPE == darwin* ]]; then
+    local total=$1 vmstat line
+    if [[ -z $total ]]; then
+      total=$(sysctl -n hw.memsize 2>/dev/null) || return 0
+      _worker_mem_total=$total
+    fi
+    vmstat=$(vm_stat 2>/dev/null) || return 0
+
+    local -i page_size=0 free=0 inactive=0 spec=0
+    for line in "${(@f)vmstat}"; do
+      case $line in
+        *"page size of "*bytes*)
+          page_size=${${line#*page size of }%% bytes*}
+          ;;
+        "Pages free:"*)
+          free=${${line##* }%.}
+          ;;
+        "Pages inactive:"*)
+          inactive=${${line##* }%.}
+          ;;
+        "Pages speculative:"*)
+          spec=${${line##* }%.}
+          ;;
+      esac
+    done
+    (( page_size > 0 && total > 0 )) || return 0
+    local -i avail=$(( (free + inactive + spec) * page_size ))
+    used_pct=$(( (total - avail) * 100 / total ))
+  elif [[ -r /proc/meminfo ]]; then
+    local -i total_kb=0 avail_kb=0
+    local k v _
+    while read -r k v _; do
+      case $k in
+        MemTotal:)     total_kb=$v ;;
+        MemAvailable:) avail_kb=$v; break ;;
+      esac
+    done </proc/meminfo
+    (( total_kb > 0 )) || return 0
+    used_pct=$(( (total_kb - avail_kb) * 100 / total_kb ))
+  else
+    return 0
+  fi
+
+  if (( used_pct > 90 )); then
+    REPLY="%B%F{magenta}${used_pct}%%%f%b "
+  fi
+}
+
+_prompt_worker_batt() {
+  emulate -L zsh
+  REPLY=""
+  [[ $OSTYPE == darwin* ]] || return 0
+
+  local batt_info
+  batt_info=$(pmset -g batt 2>/dev/null) || return 0
+  [[ $batt_info =~ '([0-9]+)%' ]] || return 0
+
+  local -i pct=$match[1]
+  (( pct < 10 )) || return 0
+
+  # Nerd Font devicons matching Starship's battery module
+  local icon='󰂑 '
+  if (( pct == 0 )); then
+    icon='󰂎 '
+  elif [[ $batt_info == *discharging* ]]; then
+    icon='󰂃 '
+  elif [[ $batt_info == *charging* && $batt_info != *'not charging'* ]]; then
+    icon='󰂄 '
+  elif [[ $batt_info == *charged* ]]; then
+    icon='󰁹 '
+  fi
+  REPLY="%B%F{red}${icon}${pct}%%%f%b "
+}
+
+_prompt_async_worker() {
+  emulate -L zsh
+  local gen=$1 need_vcs=$2 kind=$3 root=$4 jj_key=$5
+  local need_mem=$6 mem_total=$7 need_batt=$8
+  local payload="GEN	$gen"$'\n'
+  local REPLY=""
+
+  if (( need_vcs )); then
+    if [[ $kind == jj ]]; then
+      if _prompt_worker_jj "$root"; then
+        payload+="VCS_ROOT	$root"$'\n'
+        payload+="VCS_KEY	$jj_key"$'\n'
+        payload+="VCS_VAL	$REPLY"$'\n'
+      fi
+    elif [[ $kind == git ]]; then
+      if _prompt_worker_git "$root"; then
+        payload+="VCS_ROOT	$root"$'\n'
+        payload+="VCS_VAL	$REPLY"$'\n'
+      fi
+    fi
+  fi
+
+  if (( need_mem )); then
+    local _worker_mem_total=""
+    _prompt_worker_mem "$mem_total"
+    [[ -n $_worker_mem_total ]] && payload+="MEM_TOTAL	$_worker_mem_total"$'\n'
+    payload+="MEM	$REPLY"$'\n'
+  fi
+
+  if (( need_batt )); then
+    _prompt_worker_batt
+    payload+="BATT	$REPLY"$'\n'
+  fi
+
+  # Write entire response in one call so the zle -F callback reads it cleanly.
+  print -rn -- "$payload"
+}
+
+#
+# === Prompt Assembly (Zero-Fork) ===
+#
+
+_prompt_mode_key() {
+  local km=${KEYMAP:-main}
+  local reg=${REGION_ACTIVE:-0}
+  local ov=0
+  [[ ${ZLE_STATE-} == *overwrite* ]] && ov=1
+  REPLY="${km}:${reg}:${ov}:${_prompt_failed}"
+}
+
+_prompt_update_char() {
+  emulate -L zsh
+  local km=${KEYMAP:-main}
+  local -i reg=${REGION_ACTIVE:-0}
+
+  if [[ $km == vicmd ]]; then
+    if (( reg > 0 )); then
+      _p_char_seg='%B%F{yellow}❮%f%b '
+    else
+      _p_char_seg='%B%F{green}❮%f%b '
+    fi
+  elif [[ $km == replace || ${ZLE_STATE-} == *overwrite* ]]; then
+    _p_char_seg='%B%F{magenta}❮%f%b '
+  elif (( _prompt_failed )); then
+    _p_char_seg='%B%F{red}❯%f%b '
+  else
+    _p_char_seg='%B%F{green}❯%f%b '
+  fi
+}
+
+_prompt_build_left() {
+  _p_left="${_p_jobs_seg}${_p_status_seg}${_p_char_seg}"
+}
+
+_prompt_build_right() {
+  local nest_seg=""
+  (( SHLVL > 1 )) && nest_seg='🪺 '
+  _p_right="${nest_seg}${_p_vcs_seg}${_p_dir_seg}${_p_mem_seg}${_p_batt_seg}${_p_dur_seg}at %B%F{yellow}%T%f%b"
+}
+
+_prompt_update_dir() {
+  emulate -L zsh
+  (( $+functions[format_path] )) || source "$DOTFILES/shell/format-path.sh"
+  local REPLY=""
+  format_path --color=zsh "$PWD"
+  if [[ -n ${SSH_CONNECTION-}${SSH_TTY-} ]]; then
+    _p_dir_seg="%B%F{yellow}%n@%m%f%b:${REPLY} "
+  elif [[ $USER == root ]]; then
+    _p_dir_seg="%B%F{red}%n%f%b:${REPLY} "
+  else
+    _p_dir_seg="${REPLY} "
+  fi
+}
+
+#
+# === Async Orchestration (zle -F) ===
+#
+
+_prompt_async_cancel() {
+  if [[ -n $_prompt_async_fd ]]; then
+    zle -F "$_prompt_async_fd" 2>/dev/null
+    exec {_prompt_async_fd}<&- 2>/dev/null
+    _prompt_async_fd=""
+  fi
+}
+
+_prompt_async_cb() {
+  emulate -L zsh
+  local fd=$1
+  local data=""
+  IFS= read -r -d '' -u "$fd" data
+
+  zle -F "$fd" 2>/dev/null
+  exec {fd}<&- 2>/dev/null
+  [[ $_prompt_async_fd == "$fd" ]] && _prompt_async_fd=""
+
+  local line key val
+  local gen="" vcs_root="" vcs_key="" vcs_val=""
+  local -i has_vcs=0 has_mem=0 has_batt=0
+  local mem_val="" batt_val=""
+
+  for line in "${(@f)data}"; do
+    [[ $line == *$'\t'* ]] || continue
+    key=${line%%$'\t'*}
+    val=${line#*$'\t'}
+    case $key in
+      GEN)      gen=$val ;;
+      VCS_ROOT) vcs_root=$val; has_vcs=1 ;;
+      VCS_KEY)  vcs_key=$val ;;
+      VCS_VAL)  vcs_val=$val ;;
+      MEM)       mem_val=$val; has_mem=1 ;;
+      MEM_TOTAL) _prompt_mem_total=$val ;;
+      BATT)      batt_val=$val; has_batt=1 ;;
+    esac
+  done
+
+  [[ $gen == "$_prompt_async_gen" ]] || return 0
+
+  if (( has_vcs )); then
+    _prompt_vcs_cache[$vcs_root]=$vcs_val
+    [[ -n $vcs_key ]] && _prompt_jj_key_cache[$vcs_root]=$vcs_key
+    if [[ $vcs_root == "$_prompt_cur_root" ]]; then
+      _p_vcs_seg=$vcs_val
+    fi
+  fi
+
+  if (( has_mem )); then
+    _p_mem_seg=$mem_val
+    _prompt_mem_ts=$EPOCHREALTIME
+  fi
+
+  if (( has_batt )); then
+    _p_batt_seg=$batt_val
+    _prompt_batt_ts=$EPOCHREALTIME
+  fi
+
+  local old_right=$_p_right
+  _prompt_build_right
+  if [[ $_p_right != "$old_right" ]] && zle; then
+    zle reset-prompt
+  fi
+}
+
+_prompt_refresh_vcs_state() {
+  emulate -L zsh
+  local -a reply=()
+  if _prompt_vcs_root "$PWD"; then
+    _prompt_cur_kind=$reply[1]
+    _prompt_cur_root=$reply[2]
+    # Keep cached value for this repo so the prompt never flickers.
+    if (( ${+_prompt_vcs_cache[$_prompt_cur_root]} )); then
+      _p_vcs_seg=${_prompt_vcs_cache[$_prompt_cur_root]}
+    else
+      _p_vcs_seg=""
+    fi
+  else
+    _prompt_cur_kind=""
+    _prompt_cur_root=""
+    _p_vcs_seg=""
+  fi
+}
+
+_prompt_async_maybe() {
+  emulate -L zsh
+  local -i need_vcs=0 need_mem=0 need_batt=0
+  local jj_key=""
+
+  if [[ $_prompt_cur_kind == jj ]]; then
+    local REPLY=""
+    if _prompt_jj_key "$_prompt_cur_root"; then
+      jj_key=$REPLY
+      if [[ $jj_key != "${_prompt_jj_key_cache[$_prompt_cur_root]-}" ]] \
+          || (( ! ${+_prompt_vcs_cache[$_prompt_cur_root]} )); then
+        need_vcs=1
+      fi
+    else
+      need_vcs=1
+    fi
+  elif [[ $_prompt_cur_kind == git ]]; then
+    # Plain git working-tree edits don't touch .git/*, so refresh async while
+    # keeping the cached string displayed.
+    need_vcs=1
+  fi
+
+  if (( _prompt_mem_ts == 0 || EPOCHREALTIME - _prompt_mem_ts >= _prompt_mem_ttl )); then
+    need_mem=1
+  fi
+  if [[ $OSTYPE == darwin* ]] && \
+      (( _prompt_batt_ts == 0 || EPOCHREALTIME - _prompt_batt_ts >= _prompt_batt_ttl )); then
+    need_batt=1
+  fi
+
+  (( need_vcs || need_mem || need_batt )) || return 0
+
+  _prompt_async_cancel
+  (( _prompt_async_gen++ ))
+
+  local fd
+  exec {fd}< <(
+    _prompt_async_worker \
+      "$_prompt_async_gen" \
+      "$need_vcs" "$_prompt_cur_kind" "$_prompt_cur_root" "$jj_key" \
+      "$need_mem" "$_prompt_mem_total" "$need_batt"
+  )
+  if ! zle -F "$fd" _prompt_async_cb 2>/dev/null; then
+    exec {fd}<&- 2>/dev/null
+    return 0
+  fi
+  _prompt_async_fd=$fd
+}
+
+#
+# === Zsh & ZLE Hooks ===
+#
+
+_prompt_preexec() {
+  _prompt_cmd_ran=1
+  _prompt_cmd_start=$EPOCHREALTIME
+}
+
+_prompt_precmd() {
+  # MUST capture $pipestatus first before any command (even `local`) resets it.
+  local -a pipe_statuses=(${pipestatus[@]})
+  local -i last_status=${pipe_statuses[-1]:-0}
+
+  emulate -L zsh
+
+  # Jobs
+  local -i njobs=${#jobstates}
+  if (( njobs >= 2 )); then
+    _p_jobs_seg="%B%F{blue}⚙${njobs}%f%b "
+  elif (( njobs == 1 )); then
+    _p_jobs_seg="%B%F{blue}⚙%f%b "
+  else
+    _p_jobs_seg=""
+  fi
+
+  # Exit status / pipestatus and command duration (only when a command ran)
+  _prompt_failed=0
+  _p_status_seg=""
+  _p_dur_seg=""
+
+  if (( _prompt_cmd_ran )); then
+    local -i s
+    for s in "${pipe_statuses[@]}"; do
+      if (( s != 0 )); then
+        _prompt_failed=1
+        break
+      fi
+    done
+
+    if (( _prompt_failed )); then
+      if (( ${#pipe_statuses} > 1 )); then
+        _p_status_seg="%B%F{red}${(j:|:)pipe_statuses}%f%b "
+      else
+        _p_status_seg="%B%F{red}${last_status}%f%b "
       fi
     fi
 
-    # Write result and signal parent (try multiple times for reliability)
-    echo -n "$result" > "$async_file"
-    kill -USR1 "$ppid" 2>/dev/null
-    sleep 0.05
-    kill -USR1 "$ppid" 2>/dev/null
-  } &!
-  _prompt_async_pid=$!
+    if (( ${+_prompt_cmd_start} )); then
+      local -F elapsed=$(( EPOCHREALTIME - _prompt_cmd_start ))
+      if (( elapsed >= 2.0 )); then
+        local -i secs=$(( elapsed ))
+        local REPLY=""
+        _prompt_format_duration "$secs"
+        _p_dur_seg="took %B%F{yellow}${REPLY}%f%b "
+      fi
+      unset _prompt_cmd_start
+    fi
+    _prompt_cmd_ran=0
+  fi
+
+  # Default keymap at prompt start is insert mode
+  local KEYMAP=main REGION_ACTIVE=0 ZLE_STATE=""
+  _prompt_update_char
+  _prompt_mode_key
+  _prompt_last_mode=$REPLY
+  _prompt_build_left
+
+  _prompt_update_dir
+  _prompt_refresh_vcs_state
+  _prompt_build_right
+  _prompt_async_maybe
 }
 
-#
-# === Left Prompt Components ===
-#
-
-_prompt_jobs() {
-  (( ${#jobstates} > 0 )) && print -n '⚙️  '
-}
-
-_prompt_status() {
-  (( _prompt_last_exit != 0 )) && print -n "%F{red}${_prompt_last_exit}%f "
-}
-
-_prompt_char() {
-  if (( _prompt_last_exit == 0 )); then
-    print -n '%F{green}❯%f '
-  else
-    print -n '%F{red}❯%f '
+_prompt_chpwd() {
+  emulate -L zsh
+  _prompt_update_dir
+  _prompt_refresh_vcs_state
+  # When cd happens inside a ZLE widget (e.g. fzf Alt+C), precmd won't run
+  # until Enter, so refresh the prompt right away.
+  if zle; then
+    _prompt_build_right
+    _prompt_async_maybe
+    zle reset-prompt
   fi
 }
 
-#
-# === Right Prompt Components ===
-#
-
-_prompt_nest() {
-  (( SHLVL > 1 )) && print -n '🪺 '
+_prompt_zle_refresh() {
+  emulate -L zsh
+  local REPLY=""
+  _prompt_mode_key
+  [[ $REPLY == "$_prompt_last_mode" ]] && return 0
+  _prompt_last_mode=$REPLY
+  _prompt_update_char
+  _prompt_build_left
+  zle reset-prompt
 }
 
-_prompt_jj() {
-  # Also check for async result in case signal was missed
-  if [[ -f "$_PROMPT_ASYNC_FILE" ]]; then
-    _prompt_jj_status="$(<$_PROMPT_ASYNC_FILE)"
-    rm -f "$_PROMPT_ASYNC_FILE"
-  fi
-  [[ -n "$_prompt_jj_status" ]] && print -n "%F{yellow}${_prompt_jj_status}%f "
-}
-
-_prompt_dir() {
-  (( $+functions[format_path] )) || source "$DOTFILES/shell/format-path.sh"
-  local REPLY
-  format_path --color=zsh "$PWD"
-  print -n -- "${REPLY} "
-}
-
-_prompt_memory() {
-  # Only show when memory usage > 90%
-  local page_size total_mem vmstat
-  page_size=$(sysctl -n hw.pagesize 2>/dev/null) || return
-  total_mem=$(sysctl -n hw.memsize 2>/dev/null) || return
-  vmstat=$(vm_stat 2>/dev/null) || return
-
-  local free inactive spec
-  free=$(echo "$vmstat" | awk '/Pages free:/ {gsub(/\./,"",$3); print $3}')
-  inactive=$(echo "$vmstat" | awk '/Pages inactive:/ {gsub(/\./,"",$3); print $3}')
-  spec=$(echo "$vmstat" | awk '/Pages speculative:/ {gsub(/\./,"",$3); print $3}')
-
-  local available used_pct
-  available=$(( (free + inactive + spec) * page_size ))
-  used_pct=$(( (total_mem - available) * 100 / total_mem ))
-
-  (( used_pct > 90 )) && print -n "%F{magenta}${used_pct}%%%f "
-}
-
-_prompt_battery() {
-  local batt_info pct
-
-  batt_info=$(pmset -g batt 2>/dev/null) || return
-  [[ -z "$batt_info" ]] && return
-
-  # Extract percentage
-  pct=$(echo "$batt_info" | grep -oE '[0-9]+%' | head -1 | tr -d '%')
-  [[ -z "$pct" ]] && return
-
-  # Only show when battery is critically low (<10%)
-  if (( pct < 10 )); then
-    print -n "%F{red}🔋${pct}%%%f "
-  fi
-}
-
-_prompt_user() {
-  # Show username when root or SSH
-  if [[ "$USER" == "root" ]] || [[ -n "$SSH_CONNECTION" ]]; then
-    print -n '%F{yellow}%n%f'
-  fi
-}
-
-_prompt_host() {
-  # Show @hostname when SSH
-  if [[ -n "$SSH_CONNECTION" ]]; then
-    print -n '%F{yellow}@%m%f '
-  elif [[ "$USER" == "root" ]]; then
-    print -n ' '
-  fi
-}
-
-_prompt_time() {
-  print -n '%F{yellow}%T%f'
-}
-
-#
-# === Precmd Hook ===
-#
-
-_prompt_precmd() {
-  # MUST be first - capture exit status before anything else runs
-  _prompt_last_exit=$?
-
-  # Trigger async jj status check
-  _prompt_start_async
+_prompt_cleanup() {
+  _prompt_async_cancel
 }
 
 #
 # === Setup ===
 #
 
-# Add our precmd to the front (must run first to capture exit status)
-precmd_functions=(_prompt_precmd "${(@)precmd_functions}")
+setopt prompt_subst
 
-# Set prompts (prompt_subst must be enabled for function calls to work)
-PROMPT='$(_prompt_jobs)$(_prompt_status)$(_prompt_char)'
-RPROMPT='$(_prompt_nest)$(_prompt_jj)$(_prompt_dir)$(_prompt_memory)$(_prompt_battery)$(_prompt_user)$(_prompt_host)$(_prompt_time)'
+# Prepend _prompt_precmd so it captures $? / $pipestatus first (and stays ahead
+# of Kitty's _ksi_precmd which wants to run last).
+typeset -ga precmd_functions
+precmd_functions=(_prompt_precmd ${precmd_functions:#_prompt_precmd})
 
-#
-# === Cleanup ===
-#
+add-zsh-hook preexec _prompt_preexec
+add-zsh-hook chpwd _prompt_chpwd
+add-zsh-hook zshexit _prompt_cleanup
 
-_prompt_cleanup() {
-  rm -f "$_PROMPT_ASYNC_FILE"
-  [[ -n "$_prompt_async_pid" ]] && kill "$_prompt_async_pid" 2>/dev/null
-  # Clean up old cache files from previous shells
-  find "$_PROMPT_CACHE_DIR" -name 'async-*' -mmin +60 -delete 2>/dev/null
-}
+if [[ -o interactive ]]; then
+  zmodload zsh/zle 2>/dev/null
+  add-zle-hook-widget line-init _prompt_zle_refresh
+  add-zle-hook-widget keymap-select _prompt_zle_refresh
+  add-zle-hook-widget line-pre-redraw _prompt_zle_refresh
+fi
 
-# Register cleanup on shell exit
-zshexit_functions+=(_prompt_cleanup)
+# Keep PROMPT and PROMPT2 constant so Kitty's OSC 133 marks survive redraws.
+PROMPT='${_p_left}'
+RPROMPT='${_p_right}'
+PROMPT2='%F{8}∙%f '

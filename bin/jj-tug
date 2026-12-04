@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-from="heads(::push_point() & bookmarks())"
+# Shared revset alias defined in jj.symconfig/config.toml (also used by
+# zsh/prompt.zsh).
+from="tug_from()"
 to="coalesce(push_point() ~ unpushable(), push_point()- ~ unpushable() & bookmarks()::)"
 
 # allow restricting to a particular bookmark name/revision by supplying an

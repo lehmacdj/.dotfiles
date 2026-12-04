@@ -74,6 +74,8 @@ merge-tool-edits-conflict-markers = true
 # this is the topmost private commit that is a parent of the current commit
 # often this will be a mega_merge(), but it's useful for this to be generalized
 'push_point()' = "coalesce(roots(unpushable() & mutable()) & ::@, @)"
+# bookmarks targeted by `jj tug` (shared by bin/jj-tug and zsh/prompt.zsh)
+'tug_from()' = 'heads(::push_point() & bookmarks())'
 'no_description()' = "description(regex:'^$')"
 # commits that would be removed if we left them to edit something else
 'ephemeral()' = "no_description() & empty()"
@@ -104,6 +106,15 @@ str.trim()
   ++ stringify(commit.change_id()).substr(0, 4)
 '''
 
+# Display name for a bookmark, compressing auto-generated bookmarks to "<auto>"
+# (shared by format_short_commit_header below and zsh/prompt.zsh)
+'is_auto_bookmark(commit, bookmark)' = '''
+stringify(bookmark.name()) == stringify(change_bookmark_for(commit))
+'''
+'format_bookmark_name(commit, bookmark)' = '''
+if(is_auto_bookmark(commit, bookmark), "<auto>", bookmark.name())
+'''
+
 # Override format_short_commit_header to compress auto-generated bookmarks
 # Only shows <auto> if bookmark exactly matches what bookmarkify would generate
 # with * suffix if there are unpushed changes
@@ -113,19 +124,14 @@ separate(" ",
   format_short_signature(commit.author()),
   format_timestamp(commit_timestamp(commit)),
   commit.bookmarks().map(|bookmark|
-    if(stringify(bookmark.name()) == stringify(change_bookmark_for(commit)),
-      label("bookmark",
-        "<auto>" ++ if(bookmark.remote(),
-          "@" ++ bookmark.remote(),
-          if(!bookmark.synced(), "*")
-        )
+    label(
+      if(bookmark.remote() && !is_auto_bookmark(commit, bookmark),
+        "bookmark remote",
+        "bookmark"
       ),
-      label(
-        if(bookmark.remote(), "bookmark remote", "bookmark"),
-        bookmark.name()
-          ++ if(bookmark.remote(), "@" ++ bookmark.remote())
-          ++ if(!bookmark.remote() && !bookmark.synced(), "*")
-      )
+      format_bookmark_name(commit, bookmark)
+        ++ if(bookmark.remote(), "@" ++ bookmark.remote())
+        ++ if(!bookmark.remote() && !bookmark.synced(), "*")
     )
   ),
   commit.tags(),

@@ -2,7 +2,7 @@
 # Parallel Lua implementation: nvim.symconfig/lua/my/title.lua
 #
 # Usage (sourced):
-#   format_path [--color=none|ansi|zsh] [path]   # stores result in $REPLY
+#   format_path [--color=none|ansi|bash|zsh] [path]   # stores result in $REPLY
 #
 # Output format (matches nvim.symconfig/lua/my/title.lua, minus vim-only rules
 # like fugitive:// URLs and the wiki special case):
@@ -12,7 +12,7 @@
 #   Absolute path (<=4 segs):   /  or  /path
 #   Fallback (>4 segs):         …/last/4/segments
 #
-# With --color=ansi or --color=zsh, the repo name is highlighted in magenta
+# With --color=ansi|bash|zsh, the repo name is highlighted in magenta
 # (path in bold blue) and `/` is used between repo and subpath instead of `▶︎`.
 
 _format_path_tail() {
@@ -46,13 +46,13 @@ format_path() {
   local color="none"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --color=none|--color=ansi|--color=zsh)
+      --color=none|--color=ansi|--color=bash|--color=zsh)
         color="${1#--color=}"
         shift
         ;;
       --color)
         case "${2-}" in
-          none|ansi|zsh) color="$2"; shift 2 ;;
+          none|ansi|bash|zsh) color="$2"; shift 2 ;;
           *) color="ansi"; shift ;;
         esac
         ;;
@@ -91,6 +91,13 @@ format_path() {
       c_repo=$'\033[35m'
       c_sub=$'\033[34m'
       c_reset=$'\033[0m'
+      repo_sep="/"
+      ;;
+    bash)
+      c_path=$'\\[\033[1;34m\\]'
+      c_repo=$'\\[\033[35m\\]'
+      c_sub=$'\\[\033[34m\\]'
+      c_reset=$'\\[\033[0m\\]'
       repo_sep="/"
       ;;
     zsh)
@@ -134,6 +141,13 @@ format_path() {
     if [ "$color" = "zsh" ]; then
       repo_dir="${repo_dir//\%/%%}"
       subpath="${subpath//\%/%%}"
+    elif [ "$color" = "bash" ]; then
+      repo_dir="${repo_dir//\\/\\\\}"
+      repo_dir="${repo_dir//\$/\\\$}"
+      repo_dir="${repo_dir//\`/\\\`}"
+      subpath="${subpath//\\/\\\\}"
+      subpath="${subpath//\$/\\\$}"
+      subpath="${subpath//\`/\\\`}"
     fi
 
     if [ -n "$subpath" ]; then
@@ -175,6 +189,10 @@ format_path() {
 
   if [ "$color" = "zsh" ]; then
     plain="${plain//\%/%%}"
+  elif [ "$color" = "bash" ]; then
+    plain="${plain//\\/\\\\}"
+    plain="${plain//\$/\\\$}"
+    plain="${plain//\`/\\\`}"
   fi
   REPLY="${c_path}${plain}${c_reset}"
 }

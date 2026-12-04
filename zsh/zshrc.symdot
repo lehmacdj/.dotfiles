@@ -37,7 +37,6 @@ zplug "$DOTFILES/shell", from:"local", use:"env.sh", defer:0
 zplug "$DOTFILES/shell", from:"local", use:"{aliases,fzf}.sh", defer:1
 zplug "$DOTFILES/zsh/autoload", from:"local", defer:1
 zplug "zsh-users/zsh-history-substring-search", defer:1
-zplug "mafredri/zsh-async", from:"github", use:"async.zsh", defer:1
 zplug 'zplug/zplug', hook-build:'zplug --self-manage', defer:1
 
 # after compinit
@@ -56,7 +55,7 @@ if ! zplug check --verbose; then
 else
     # otherwise just let the plugins go, with instant prompt loading
     source "$DOTFILES/zsh/instant-zsh.zsh"
-    instant-zsh-pre $'\e[6 q\e[32m❯ \e[0m' # set line cursor, then green basic prompt
+    instant-zsh-pre $'\e[6 q\e[1;32m❯ \e[0m' # set line cursor, then bold green basic prompt
     zplug-load-locked
     [ -f "$HOME/.local.zsh" ] && source "$HOME/.local.zsh"
     instant-zsh-post

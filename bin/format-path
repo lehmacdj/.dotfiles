@@ -3,7 +3,7 @@
 # Wraps shell/format-path.sh (parallel Lua implementation:
 # nvim.symconfig/lua/my/title.lua).
 #
-# Usage: format-path [--color=none|ansi|zsh] [path]
+# Usage: format-path [--color=none|ansi|bash|zsh] [path]
 #   path defaults to $PWD
 
 set -euo pipefail
