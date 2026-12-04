@@ -1,4 +1,8 @@
-require("image").setup {
+-- image.nvim queries the size of stdout and writes Kitty graphics to it.
+if vim.uv.guess_handle(1) ~= "tty" then return end
+
+local image = require("image")
+image.setup {
   backend = "kitty",
   kitty_method = "normal",
   integrations = {
@@ -17,3 +21,17 @@ require("image").setup {
     },
   },
 }
+
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "markdown",
+  callback = function(event)
+    -- Previewing image-heavy notes is expensive. Enable it on demand.
+    image.disable()
+    local opts = { buffer = event.buf }
+    vim.keymap.set("n", "[op", image.disable, opts)
+    vim.keymap.set("n", "]op", image.enable, opts)
+    vim.keymap.set("n", "yop", function()
+      if image.is_enabled() then image.disable() else image.enable() end
+    end, opts)
+  end,
+})
