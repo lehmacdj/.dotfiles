@@ -101,7 +101,7 @@ end
 -- Default configuration function
 local function title_configs(ctx)
   return {
-    -- Special case for wiki
+    -- Special case for wiki (intentionally vim-only, not in shell/format-path.sh)
     ctx.home_segments and ctx.home_segments[4] == 'wiki' and '📝 wiki ✨',
 
     -- Fugitive just off home directory

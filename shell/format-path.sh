@@ -4,8 +4,8 @@
 # Usage (sourced):
 #   format_path [--color=none|ansi|zsh] [path]   # stores result in $REPLY
 #
-# Output format (matches nvim.symconfig/lua/my/title.lua):
-#   Wiki dir:                   📝 wiki ✨
+# Output format (matches nvim.symconfig/lua/my/title.lua, minus vim-only rules
+# like fugitive:// URLs and the wiki special case):
 #   VCS repo directly in ~:     ~/repo  or  ~/repo▶︎subpath  (max 3 segs)
 #   VCS repo elsewhere:         …/repo  or  …/repo▶︎subpath  (max 3 segs)
 #   Home-relative (<=4 segs):   ~  or  ~/path
@@ -40,33 +40,6 @@ _format_path_tail() {
     _fp_truncated=0
     REPLY="$out"
   fi
-}
-
-_format_path_is_wiki() {
-  local p="$1" home="$2"
-  case "$p" in
-    "$home/wiki"|"$home/wiki/"*) return 0 ;;
-  esac
-  # Check 4th path segment under $HOME (e.g. iCloud Drive wiki); resolve
-  # symlinks in-process when running under zsh.
-  local check="$p" h="$home"
-  if [ -n "${ZSH_VERSION-}" ]; then
-    check="${p:A}"
-    h="${home:A}"
-  fi
-  case "$check" in
-    "$h"/*) ;;
-    *) return 1 ;;
-  esac
-  local rest="${check#"$h"/}" seg="" i=0
-  while [ -n "$rest" ] && [ "$i" -lt 4 ]; do
-    case "$rest" in
-      */*) seg="${rest%%/*}"; rest="${rest#*/}" ;;
-      *) seg="$rest"; rest="" ;;
-    esac
-    i=$((i + 1))
-  done
-  [ "$i" -eq 4 ] && [ "$seg" = "wiki" ]
 }
 
 format_path() {
@@ -130,12 +103,6 @@ format_path() {
   esac
 
   local _fp_truncated=0
-
-  # Special case for wiki
-  if _format_path_is_wiki "$p" "$home"; then
-    REPLY="${c_path}📝 wiki ✨${c_reset}"
-    return 0
-  fi
 
   # Find nearest VCS root (.git or .jj; -e handles worktree/submodule .git files)
   local dir="$p" vcs_root=""
