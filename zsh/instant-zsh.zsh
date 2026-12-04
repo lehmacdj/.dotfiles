@@ -1,65 +1,34 @@
 # Make zsh start INSTANTLY with this one weird trick.
+# Based on https://gist.github.com/romkatv/8b318a610dc302bdbe1487bb1847ad99,
+# extended with optional right-prompt preview and DEC 2026 synchronized output
+# to prevent flashing when replacing the loading prompt with the real prompt.
 #
-#         https://asciinema.org/a/274255
-#
-#                   HOW TO USE
-#
-# 1. Download this script.
-#
-#   curl -fsSL -o ~/instant-zsh.zsh https://gist.github.com/romkatv/8b318a610dc302bdbe1487bb1847ad99/raw
-#
-# 2. Add this at the top of your ~/.zshrc.
-#
-#   source ~/instant-zsh.zsh
-#   instant-zsh-pre '%n@%m %~%# '
-#
-# Adjust the argument of instant-zsh-pre to be similar to your real prompt.
-# For example, if you are using Powerlevel10k with lean style, this works well:
-#
-#   instant-zsh-pre "%B%39F${${(V)${(%):-%~}//\%/%%}//\//%b%31F/%B%39F}%b%f"$'\n'"%76F❯%f "
-#
-# If you override PROMPT_EOL_MARK in your zsh config files, move the definition
-# above the instant-zsh-pre call.
-#
-# 3. Add this at the bottom of your ~/.zshrc.
-#
+# Usage:
+#   source "$DOTFILES/zsh/instant-zsh.zsh"
+#   instant-zsh-pre left-prompt [right-prompt]
+#   ... rest of ~/.zshrc ...
 #   instant-zsh-post
-#
-# 4. Optional: Compile instant-zsh.zsh for faster loading.
-#
-#   zcompile ~/instant-zsh.zsh
-#
-#                  HOW IT WORKS
-#
-# This doesn't actually make your zsh start instantly, hence the reference to the
-# "one weird trick" advertisement. It does, however, make it feel like zsh is loading
-# faster. Or, put it another way, your original zsh wasn't so slow to load, but you
-# thought it was slow. Now you see that it was pretty fast all along.
-#
-# Here's how it work. To make your zsh "start instantly" all you need to do is print
-# your prompt immediately when zsh starts, before doing anything else. At the top of
-# ~/.zshrc is a good place for this. If your prompt takes a long time to initialize,
-# print something that looks close enough. Then, while the rest of ~/.zshrc is evaluated
-# and precmd hooks are run, all keyboard input simply gets buffered. Once initialization
-# is complete, clear the screen and allow the real prompt be printed where the "loading"
-# prompt was before. With the real prompt in place, all buffered keyboard input is
-# processed by zle.
-#
-# It's a bit gimmicky but it does reduce the perceived ZSH startup latency by a lot.
-# To make it more interesting, add `sleep 1` at the bottom of zsh and try opening a new
-# tab in your terminal. It's still instant!
 
-# Usage: instant-zsh-pre loading-prompt
-#
-# Prints the specified prompt after percent expansion (but not single word shell
-# expansions). The prompt is replaced inplace once the real prompt is initialized.
-#
-# For best results, set loading-prompt to something that looks similar
-# (or, ideally, identical) to the real prompt.
-#
-# Must be called at the very top of ~/.zshrc. Must be paired with instant-zsh-post.
-#
-# If you want to override PROMPT_EOL_MARK, do it before calling instant-zsh-pre.
+# Sets REPLY to the terminal column width of a %-expanded prompt string.
+function _instant-zsh-width() {
+  emulate -L zsh
+  local COLUMNS=1024
+  local -i x=0 y=$#1 m
+  if (( y )); then
+    while (( ${${(%):-$1%$y(l.1.0)}[-1]} )); do
+      x=y
+      (( y *= 2 ))
+    done
+    while (( y > x + 1 )); do
+      m=$(( x + (y - x) / 2 ))
+      if (( ${${(%):-$1%$m(l.1.0)}[-1]} )); then x=m; else y=m; fi
+    done
+  fi
+  REPLY=$x
+}
+
+# Prints the loading prompt (and optional right-aligned prompt) after percent
+# expansion. The prompt is replaced in place once the real prompt is ready.
 function instant-zsh-pre() {
   zmodload zsh/terminfo
 
@@ -73,35 +42,49 @@ function instant-zsh-pre() {
 
     # Emulate prompt_cr and prompt_sp.
     local eol_mark=${PROMPT_EOL_MARK-"%B%S%#%s%b"}
-    local -i fill=COLUMNS
+    local REPLY=0
+    _instant-zsh-width "$eol_mark"
+    local -i fill=$(( COLUMNS - REPLY ))
 
-    () {
-      local COLUMNS=1024
-      local -i x y=$#1 m
-      if (( y )); then
-        while (( ${${(%):-$1%$y(l.1.0)}[-1]} )); do
-          echo $y
-          x=y
-          (( y *= 2 ));
-        done
-        local xy
-        while (( y > x + 1 )); do
-          m=$(( x + (y - x) / 2 ))
-          typeset ${${(%):-$1%$m(l.x.y)}[-1]}=$m
-        done
+    # Compute optional right-prompt placement (matches ZLE's RPROMPT column).
+    local rpart=""
+    if (( $# >= 2 )) && [[ -n $2 ]]; then
+      _instant-zsh-width "$1"
+      local -i lw=$REPLY
+      _instant-zsh-width "$2"
+      local -i rw=$REPLY
+      local -i rindent=${ZLE_RPROMPT_INDENT:-1}
+      local -i gap=$(( COLUMNS - lw - rw - rindent ))
+      if (( gap >= 1 && rw > 0 )); then
+        rpart=$'\e['"${gap}C${(%)2}"$'\e['"$(( gap + rw ))D"
       fi
-      (( fill -= x ))
-    } $eol_mark
+    fi
 
+    # Wrap initial draw in DEC 2026 synchronized output so prompt_sp + cuu 10
+    # never flashes on screen.
+    print -rn -- $'\e[?2026h'
     print -r ${(%):-$eol_mark${(pl.$fill.. .)}$'\r'%b%k%f%E}$'\n\n\n\n\n\n\n\n\n'
     echoti cuu 10
-    print -rn -- ${terminfo[sc]}${(%)1}
+    print -rn -- "${terminfo[sc]}${(%)1}${rpart}"$'\e[?2026l'
 
     _clear-loading-prompt() {
       unsetopt localoptions
       setopt prompt_cr prompt_sp
       () {
         emulate -L zsh
+        # Begin synchronized output so the clear + ZLE's real prompt redraw
+        # commit in a single frame with no blank-line flash. The one-shot
+        # zle-line-init hook closes sync output right after ZLE draws the prompt.
+        if [[ -o interactive ]] && zmodload zsh/zle 2>/dev/null; then
+          autoload -Uz add-zle-hook-widget
+          _instant-zsh-end-sync() {
+            print -rn -- $'\e[?2026l'
+            add-zle-hook-widget -d line-init _instant-zsh-end-sync
+            unfunction _instant-zsh-end-sync
+          }
+          add-zle-hook-widget line-init _instant-zsh-end-sync
+          print -rn -- $'\e[?2026h'
+        fi
         # Clear the loading prompt. The real prompt is about to get printed.
         print -rn -- $terminfo[rc]$terminfo[sgr0]$terminfo[ed]
         unfunction _clear-loading-prompt

@@ -446,6 +446,16 @@ _prompt_update_dir() {
   fi
 }
 
+# Populate synchronous left and right prompt strings for instant-zsh-pre.
+_prompt_instant_preview() {
+  emulate -L zsh
+  local KEYMAP=main REGION_ACTIVE=0 ZLE_STATE=""
+  _prompt_update_char
+  _prompt_build_left
+  _prompt_update_dir
+  _prompt_build_right
+}
+
 #
 # === Async Orchestration (zle -F) ===
 #

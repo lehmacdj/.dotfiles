@@ -43,6 +43,10 @@ zplug 'zplug/zplug', hook-build:'zplug --self-manage', defer:1
 zplug "zsh-users/zsh-syntax-highlighting", defer:2
 zplug "$DOTFILES/zsh", from:"local", use:"post_compinit.zsh", defer:2
 
+# Load prompt before instant-zsh-pre so the loading preview shares the exact
+# left and synchronous right prompt (~1.5 ms, zero forks).
+source "$DOTFILES/zsh/prompt.zsh"
+
 # check if there are plugins that need to be installed
 if ! zplug check --verbose; then
     printf "Install? [y/N]: "
@@ -55,7 +59,8 @@ if ! zplug check --verbose; then
 else
     # otherwise just let the plugins go, with instant prompt loading
     source "$DOTFILES/zsh/instant-zsh.zsh"
-    instant-zsh-pre $'\e[6 q\e[1;32m❯ \e[0m' # set line cursor, then bold green basic prompt
+    _prompt_instant_preview
+    instant-zsh-pre $'%{\e[6 q%}'$_p_left "$_p_right"
     zplug-load-locked
     [ -f "$HOME/.local.zsh" ] && source "$HOME/.local.zsh"
     instant-zsh-post
