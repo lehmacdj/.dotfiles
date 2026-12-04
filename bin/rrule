@@ -185,7 +185,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "time",
         nargs="?",
-        help="when the first trigger fires: claude, codex, 18:30, 2h3m, 90",
+        help=(
+            "when the first trigger fires: "
+            "claude, codex, agy, 18:30, 2h3m, 90"
+        ),
     )
     parser.add_argument(
         "-r",

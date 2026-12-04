@@ -101,7 +101,7 @@ def prompt_for_time() -> str:
     print("  Enter delay time.")
     print(
         "  \033[2mExamples: 30s, 1m, 1h30, 1d, 1w, 14:00, 5:31pm, "
-        "claude, codex\033[0m\n"
+        "claude, codex, agy\033[0m\n"
     )
 
     while True:
@@ -171,7 +171,7 @@ def main(args: List[str]) -> str:
     parser.add_argument(
         "-t",
         "--time",
-        help="Time to wait (e.g. 10s, 1m, 1h, 1d, 1w, claude, codex)",
+        help="Time to wait (e.g. 10s, 1m, 1h, 1d, 1w, claude, codex, agy)",
     )
 
     try:

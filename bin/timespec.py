@@ -2,8 +2,8 @@
 # Shared time-spec parsing for `rrule` and kitty's delayed_key.py kitten.
 #
 # A time spec is one of:
-#   - a provider name ("claude", "codex"): the delay until that provider's
-#     next usable limit reset, per the CodexBar CLI
+#   - a provider name ("claude", "codex", "agy"): the delay until that
+#     provider's next usable limit reset, per the CodexBar CLI
 #   - a clock time ("18:30", "5:31pm"): the delay until that time next occurs
 #   - a duration ("1w2d", "5h45m", "2h34", "90"): a duration in seconds
 #     (days are 24 hours; weeks are 7 days)
@@ -21,7 +21,13 @@ import subprocess
 import time
 from typing import Optional
 
-CODEXBAR_PROVIDERS = ("claude", "codex")
+# Map accepted provider names/aliases to CodexBar's `--provider` value.
+CODEXBAR_PROVIDERS = {
+    "claude": "claude",
+    "codex": "codex",
+    "agy": "antigravity",
+    "antigravity": "antigravity",
+}
 CODEXBAR_TIMEOUT_SECONDS = 30
 # Fire slightly after the reported reset so clock skew or a provider rounding
 # its reset time down can't land us before the limit actually resets.
@@ -117,16 +123,31 @@ def parse_reset_timestamp(value) -> Optional[float]:
     return parsed.timestamp()
 
 
+def iter_usage_windows(usage: dict):
+    for name in ("primary", "secondary", "tertiary"):
+        window = usage.get(name)
+        if isinstance(window, dict):
+            yield window
+
+    # Providers like Antigravity summarize per-model-group worst usage in
+    # primary/secondary while exposing all individual rate-limit windows
+    # (e.g. 5-hour and weekly) in extraRateWindows.
+    extra_windows = usage.get("extraRateWindows")
+    if isinstance(extra_windows, list):
+        for entry in extra_windows:
+            if not isinstance(entry, dict):
+                continue
+            window = entry.get("window")
+            if isinstance(window, dict):
+                yield window
+
+
 def select_reset_delay(usage: dict, now: Optional[float] = None) -> float:
     if now is None:
         now = time.time()
 
     windows = []
-    for name in ("primary", "secondary", "tertiary"):
-        window = usage.get(name)
-        if not isinstance(window, dict):
-            continue
-
+    for window in iter_usage_windows(usage):
         resets_at = parse_reset_timestamp(window.get("resetsAt"))
         if resets_at is None or resets_at <= now:
             continue
@@ -158,8 +179,8 @@ def resolve_time_arg(
     arg: str,
     now: Optional[datetime.datetime] = None,
 ) -> float:
-    provider = arg.strip().lower()
-    if provider not in CODEXBAR_PROVIDERS:
+    provider = CODEXBAR_PROVIDERS.get(arg.strip().lower())
+    if provider is None:
         return parse_time_arg(arg, now=now)
 
     usage = fetch_codexbar_usage(provider)
@@ -326,6 +347,65 @@ def run_tests() -> None:
             },
             10860,
         ),
+        (
+            # Antigravity reports the highest-used window in primary (weekly)
+            # and exposes the shorter 5-hour window in extraRateWindows.
+            {
+                "primary": {
+                    "usedPercent": 60,
+                    "resetsAt": "2026-08-01T15:00:00Z",
+                },
+                "secondary": {
+                    "usedPercent": 0,
+                    "resetsAt": "1970-01-01T00:00:00Z",
+                },
+                "extraRateWindows": [
+                    {
+                        "id": "antigravity-quota-summary-gemini-5h",
+                        "window": {
+                            "usedPercent": 3,
+                            "resetsAt": "2026-08-01T13:00:00Z",
+                        },
+                    },
+                    {
+                        "id": "antigravity-quota-summary-gemini-weekly",
+                        "window": {
+                            "usedPercent": 60,
+                            "resetsAt": "2026-08-01T15:00:00Z",
+                        },
+                    },
+                ],
+            },
+            3660,
+        ),
+        (
+            # When both 5-hour and weekly windows in extraRateWindows are
+            # exhausted, wait for the later reset even if primary only shows
+            # the 5-hour window.
+            {
+                "primary": {
+                    "usedPercent": 100,
+                    "resetsAt": "2026-08-01T13:00:00Z",
+                },
+                "extraRateWindows": [
+                    {
+                        "id": "antigravity-quota-summary-gemini-5h",
+                        "window": {
+                            "usedPercent": 100,
+                            "resetsAt": "2026-08-01T13:00:00Z",
+                        },
+                    },
+                    {
+                        "id": "antigravity-quota-summary-gemini-weekly",
+                        "window": {
+                            "usedPercent": 100,
+                            "resetsAt": "2026-08-01T15:00:00Z",
+                        },
+                    },
+                ],
+            },
+            10860,
+        ),
     )
     for usage, expected in reset_cases:
         actual = select_reset_delay(usage, now=reset_now)
@@ -341,10 +421,49 @@ def run_tests() -> None:
     else:
         raise AssertionError("missing reset: expected an invalid time error")
 
+    provider_cases = {
+        "agy": "antigravity",
+        " AGY ": "antigravity",
+        "antigravity": "antigravity",
+        "claude": "claude",
+        "codex": "codex",
+    }
+    resolve_now = datetime.datetime(
+        2026, 8, 1, 12, 0, tzinfo=datetime.timezone.utc
+    )
+    seen_providers = []
+    original_fetch = fetch_codexbar_usage
+    try:
+        def fake_fetch(provider: str) -> dict:
+            seen_providers.append(provider)
+            return {
+                "primary": {
+                    "usedPercent": 10,
+                    "resetsAt": "2026-08-01T13:00:00Z",
+                },
+            }
+
+        globals()["fetch_codexbar_usage"] = fake_fetch
+        for arg, expected_provider in provider_cases.items():
+            seen_providers.clear()
+            delay = resolve_time_arg(arg, now=resolve_now)
+            if seen_providers != [expected_provider]:
+                raise AssertionError(
+                    f"{arg!r}: expected provider {expected_provider!r}, "
+                    f"got {seen_providers!r}"
+                )
+            if delay != 3660:
+                raise AssertionError(
+                    f"{arg!r}: expected 3660s, got {delay}s"
+                )
+    finally:
+        globals()["fetch_codexbar_usage"] = original_fetch
+
     print(
         f"Passed {len(valid_cases)} valid and "
         f"{len(invalid_cases)} invalid time parsing tests, plus "
-        f"{len(reset_cases) + 1} CodexBar reset tests."
+        f"{len(reset_cases) + 1} CodexBar reset tests and "
+        f"{len(provider_cases)} provider alias tests."
     )
 
 
