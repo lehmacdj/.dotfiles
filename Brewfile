@@ -10,7 +10,6 @@ cask '1password'
 brew 'bash'
 brew 'zsh'
 brew 'fzf'
-brew 'starship' # prompt for bash/zsh
 brew 'git'
 brew 'rg'
 brew 'fd'
