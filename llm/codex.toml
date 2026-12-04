@@ -6,6 +6,7 @@ approvals_reviewer = "auto_review"
 
 [features]
 memories = true
+tui_extensions_statusline = true
 
 [memories]
 generate_memories = true
@@ -13,7 +14,8 @@ use_memories = true
 
 [tui]
 vim_mode_default = true
-# Match the Claude footer order. Codex reports remaining quota in each window.
+status_line_provider = { server = "dotfiles-statusline", tool = "statusline" }
+# Keep the built-in footer available when the provider is unavailable.
 status_line = [
   "context-used",
   "context-window-size",
@@ -21,4 +23,10 @@ status_line = [
   "five-hour-limit",
   "weekly-limit",
   "model-with-reasoning",
+  "thread-id",
 ]
+
+[mcp_servers.dotfiles-statusline]
+command = "python3"
+# The installer resolves the script path relative to this file.
+args = ["-u", "codex-statusline.py"]

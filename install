@@ -250,14 +250,10 @@ if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
     fi
 fi
 
-# Codex shares config.toml with machine-specific state. A fresh install only
-# needs a private copy; use a TOML-aware merge on machines with existing state.
+# Codex shares config.toml with machine-specific state. The merge also resolves
+# the path to the custom statusline provider in this checkout.
 codex_config="$HOME/.codex/config.toml"
-if [ ! -e "$codex_config" ] && [ ! -L "$codex_config" ]; then
-    install -m 600 "$DOTFILES/llm/codex.toml" "$codex_config"
-elif ! cmp -s "$DOTFILES/llm/codex.toml" "$codex_config"; then
-    uv run --script "$DOTFILES/llm/install-codex-config.py" "$codex_config"
-fi
+uv run --script "$DOTFILES/llm/install-codex-config.py" "$codex_config"
 
 # Antigravity CLI mixes preferences with local state (trustedWorkspaces) and
 # rewrites settings.json atomically; its sandbox also blocks symlink targets of

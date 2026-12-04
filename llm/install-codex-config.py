@@ -18,7 +18,10 @@ def merge(target, preferences):
 
 # Codex writes trust records and app state to the same file as preferences.
 # Merge individual keys so those records and any local comments survive.
-preferences = tomlkit.loads(Path(__file__).with_name("codex.toml").read_text())
+source = Path(__file__).resolve().with_name("codex.toml")
+preferences = tomlkit.loads(source.read_text())
+statusline = preferences["mcp_servers"]["dotfiles-statusline"]
+statusline["args"][1] = str(source.parent / statusline["args"][1])
 path = Path(sys.argv[1]).resolve()
 original = path.read_bytes() if path.exists() else b""
 config = tomlkit.loads(original.decode())
