@@ -463,7 +463,8 @@ _prompt_instant_preview() {
 _prompt_async_cancel() {
   if [[ -n $_prompt_async_fd ]]; then
     zle -F "$_prompt_async_fd" 2>/dev/null
-    exec {_prompt_async_fd}<&- 2>/dev/null
+    # Redirections on exec persist in the shell. Close only the worker fd.
+    exec {_prompt_async_fd}<&-
     _prompt_async_fd=""
   fi
 }
@@ -475,7 +476,7 @@ _prompt_async_cb() {
   IFS= read -r -d '' -u "$fd" data
 
   zle -F "$fd" 2>/dev/null
-  exec {fd}<&- 2>/dev/null
+  exec {fd}<&-
   [[ $_prompt_async_fd == "$fd" ]] && _prompt_async_fd=""
 
   local line key val
@@ -587,7 +588,7 @@ _prompt_async_maybe() {
       "$need_mem" "$_prompt_mem_total" "$need_batt"
   )
   if ! zle -F "$fd" _prompt_async_cb 2>/dev/null; then
-    exec {fd}<&- 2>/dev/null
+    exec {fd}<&-
     return 0
   fi
   _prompt_async_fd=$fd
