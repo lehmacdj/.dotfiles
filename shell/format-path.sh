@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared bash+zsh path formatter for prompts, statuslines, and terminal titles.
 # Parallel Lua implementation: nvim.symconfig/lua/my/title.lua
 #
@@ -129,6 +130,7 @@ format_path() {
     local vcs_parent="${vcs_root%/*}"
     [ -n "$vcs_parent" ] || vcs_parent="/"
     local prefix="…/"
+    # shellcheck disable=SC2088
     [ "$vcs_parent" = "$home" ] && prefix="~/"
 
     local subpath=""
@@ -170,6 +172,7 @@ format_path() {
         local home_sub="${p#"$home"/}"
         _format_path_tail "$home_sub" 4
         if [ "$_fp_truncated" -eq 0 ]; then
+          # shellcheck disable=SC2088
           plain="~/$REPLY"
         else
           _format_path_tail "$p" 4

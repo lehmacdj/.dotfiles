@@ -22,6 +22,7 @@ if [ -n "$_fzf_bin" ]; then
       source <("$_fzf_bin" --bash)
     fi
   elif [ -n "$ZSH_VERSION" ]; then
+    # shellcheck disable=SC2154
     if (( $+functions[_dotfiles_source_cached] )); then
       _dotfiles_source_cached "fzf-init.zsh" "$_fzf_bin" "$_fzf_bin" --zsh
     else

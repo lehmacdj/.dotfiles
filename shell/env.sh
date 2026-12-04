@@ -19,6 +19,7 @@ esac
 if [ -n "$ZSH_VERSION" ]; then
     shell_string="zsh"
     # Deduplicate PATH/MANPATH/FPATH natively in zsh (avoids consolidate-path forks)
+    # shellcheck disable=SC2034
     typeset -U path manpath fpath
     zmodload -F zsh/stat b:zstat 2>/dev/null
 elif [ -n "$BASH_VERSION" ]; then
