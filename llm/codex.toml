@@ -12,6 +12,7 @@ generate_memories = true
 use_memories = true
 
 [tui]
+vim_mode_default = true
 # Match the Claude footer order. Codex reports remaining quota in each window.
 status_line = [
   "context-used",
