@@ -9,6 +9,9 @@ input="$(cat)"
 # preserves empty fields so absent optional values don't shift later ones.
 mapfile -t fields < <(
   printf '%s' "$input" | jq -r '
+    def format_model:
+      sub("^(Gemini|Claude) "; "")
+      | sub("\\((?<tag>[^)]+)\\)$"; "(\(.tag | ascii_downcase))");
     def quota_prefix:
       if ((.model.display_name // .model.id // "") | test("claude|gpt"; "i"))
       then "3p"
@@ -22,7 +25,7 @@ mapfile -t fields < <(
 
     [
       (.conversation_id // .session_id // ""),
-      (.model.display_name // "?"),
+      ((.model.display_name // "?") | format_model),
       (.workspace.current_dir // .cwd // "?"),
       (if (.context_window.used_percentage != null)
           and ((.context_window.context_window_size // 0) > 0)
@@ -53,8 +56,11 @@ cycle_mode="${fields[8]}"
 vim_mode="${fields[9]}"
 term_width="${fields[10]}"
 
+dim=$'\033[2m'
 yellow=$'\033[33m'
 red=$'\033[31m'
+cyan=$'\033[36m'
+violet=$'\033[95m'
 reset=$'\033[0m'
 
 # Threshold color for a usage percentage: default color until 70, then yellow
@@ -95,23 +101,50 @@ if [[ -n "$seven" ]]; then
   seven_seg="$(color_for "$p")7d ${p}% used${reset}"
 fi
 
-# --- assemble, joining non-empty segments with " | " -----------------------
-# Order: conversation id, context window, directory, usage limits, model,
-# cycle mode, vim mode.
+# --- mode row (matches Claude Code's footer below the status line) ---------
+vim_seg=""
+[[ -n "$vim_mode" ]] && vim_seg="-- ${vim_mode} --"
+
+mode_hint="${dim}(shift+tab to cycle)${reset}"
+mode_seg=""
+case "$cycle_mode" in
+  ""|default) ;;
+  auto)
+    mode_seg="${yellow}⏵⏵ auto mode on${reset} ${mode_hint}"
+    ;;
+  accept-edits)
+    mode_seg="${violet}⏵⏵ accept edits on${reset} ${mode_hint}"
+    ;;
+  plan)
+    mode_seg="${cyan}⏸ plan mode on${reset} ${mode_hint}"
+    ;;
+  *)
+    mode_seg="${yellow}⏵⏵ ${cycle_mode} mode on${reset} ${mode_hint}"
+    ;;
+esac
+
+# --- assemble, matching Claude Code's 2-line footer layout -----------------
+# Line 1: context window, directory, usage limits, model — with the
+# conversation id right-aligned in dim text (like Claude's "copy sid" button).
+# Line 2: vim mode, then cycle mode.
 parts=()
-[[ -n "$conversation_id" ]] && parts+=("$conversation_id")
 [[ -n "$ctx" ]] && parts+=("$ctx")
 parts+=("$dir")
 [[ -n "$five_seg" ]] && parts+=("$five_seg")
 [[ -n "$seven_seg" ]] && parts+=("$seven_seg")
 parts+=("$model")
-[[ -n "$cycle_mode" ]] && parts+=("$cycle_mode")
-[[ -n "$vim_mode" ]] && parts+=("$vim_mode")
 
 visible_len() {
   local stripped="${1//$'\033'\[*([0-9;])m/}"
   printf '%d' "${#stripped}"
 }
+
+indent="  "
+indent_len=2
+max_w=0
+if (( term_width > indent_len )); then
+  max_w=$(( term_width - indent_len ))
+fi
 
 out=""
 line=""
@@ -119,20 +152,51 @@ line_len=0
 for p in "${parts[@]}"; do
   p_len="$(visible_len "$p")"
   if [[ -z "$line" ]]; then
-    line="$p"
-    line_len="$p_len"
-  elif (( term_width > 0 && line_len + 3 + p_len > term_width )); then
+    line="${indent}${p}"
+    line_len=$(( indent_len + p_len ))
+  elif (( max_w > 0 && line_len + 3 + p_len > max_w )); then
     [[ -n "$out" ]] && out+=$'\n'
     out+="$line"
-    line="$p"
-    line_len="$p_len"
+    line="${indent}${p}"
+    line_len=$(( indent_len + p_len ))
   else
     line+=" | $p"
     line_len=$(( line_len + 3 + p_len ))
   fi
 done
+
+if [[ -n "$conversation_id" ]]; then
+  id_seg="${dim}${conversation_id}${reset}"
+  id_len=${#conversation_id}
+  if (( max_w > 0 && line_len + 2 + id_len <= max_w )); then
+    printf -v pad '%*s' $(( max_w - line_len - id_len )) ""
+    line+="${pad}${id_seg}"
+  elif (( max_w == 0 )); then
+    line+=" | ${id_seg}"
+  else
+    [[ -n "$out" ]] && out+=$'\n'
+    out+="$line"
+    line="${indent}${id_seg}"
+  fi
+fi
+
 if [[ -n "$line" ]]; then
   [[ -n "$out" ]] && out+=$'\n'
   out+="$line"
 fi
+
+if [[ -n "$vim_seg" && -n "$mode_seg" ]]; then
+  vim_len="$(visible_len "$vim_seg")"
+  mode_len="$(visible_len "$mode_seg")"
+  if (( max_w > 0 && indent_len + vim_len + 1 + mode_len > max_w )); then
+    out+=$'\n'"${indent}${vim_seg}"$'\n'"${indent}${mode_seg}"
+  else
+    out+=$'\n'"${indent}${vim_seg} ${mode_seg}"
+  fi
+elif [[ -n "$vim_seg" ]]; then
+  out+=$'\n'"${indent}${vim_seg}"
+elif [[ -n "$mode_seg" ]]; then
+  out+=$'\n'"${indent}${mode_seg}"
+fi
+
 printf '%s' "$out"
