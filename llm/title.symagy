@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Antigravity CLI (agy) feeds session state as JSON on stdin.
+input="$(cat)"
+
+state=""
+topic=""
+cwd=""
+if [ -n "$input" ]; then
+  {
+    IFS= read -r state || true
+    IFS= read -r topic || true
+    IFS= read -r cwd || true
+  } < <(
+    printf '%s' "$input" | jq -r '
+      [
+        (.agent_state // ""),
+        ((.conversation_title // "")
+          | gsub("[\r\n\t ]+"; " ")
+          | gsub("^ | $"; "")),
+        (.workspace.current_dir // .cwd // "")
+      ] | .[]
+    '
+  )
+fi
+
+case "$state" in
+  working|tool_use|thinking) glyph="●" ;;
+  reviewing|authenticating)  glyph="?" ;;
+  error)                     glyph="!" ;;
+  *)                         glyph="✳" ;;
+esac
+
+if [ -n "$topic" ]; then
+  printf '%s %s' "$glyph" "$topic"
+elif [ -n "$cwd" ]; then
+  # shellcheck source=../shell/format-path.sh
+  source "$HOME/.dotfiles/shell/format-path.sh"
+  format_path "$cwd"
+  printf '%s %s' "$glyph" "$REPLY"
+else
+  printf '%s agy' "$glyph"
+fi
