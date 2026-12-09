@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Minimal headless ACP wrapper with warm per-session workers for claude, codex, and agy."""
 
+from __future__ import annotations
+
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
