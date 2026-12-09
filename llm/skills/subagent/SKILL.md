@@ -27,6 +27,8 @@ Useful options on `spawn`:
 - `--timeout <seconds>`: Bound how long to wait for a turn before terminating the worker (if a native session ID was already created, the session is saved so you can still resume or attach).
 - `--json`: Return structured JSON (`id`, `provider`, `session_id`, `cwd`, `turn`, `ok`, `response`, `error`, `notices`, `duration_seconds`).
 
+If the provider reaches its output token limit, the command prints the partial response and exits with code 1. JSON reports `status: "incomplete"` and `stop_reason: "max_tokens"`. Use the returned session ID to continue with `send`.
+
 ## Send follow-up messages
 
 Pass the exact `id` (or `--name` alias) returned by `spawn` to continue the exact same session with full prior context in its original working directory:
@@ -35,7 +37,7 @@ Pass the exact `id` (or `--name` alias) returned by `spawn` to continue the exac
 subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
 ```
 
-Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent sends to the same session serialize automatically. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--timeout`, and `--json`.
+Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent sends to the same session serialize automatically. A queued send starts its `--timeout` after acquiring the session lock and starting any needed worker. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--timeout`, and `--json`.
 
 ## Answer permission requests
 

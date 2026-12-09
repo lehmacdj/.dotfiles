@@ -1339,6 +1339,8 @@ class AcpDriver:
             )
 
         stop_reason = (res.get("result") or {}).get("stopReason")
+        error = None
+        raw_error = None
         if stop_reason == "cancelled" and self._denied_in_turn:
             note = (
                 f"{self.provider} stopped the turn after permission was denied"
@@ -1346,32 +1348,25 @@ class AcpDriver:
             notices.append(note)
             if not response.strip():
                 response = note + "."
-            return turn_result(
-                ok=True,
-                session_id=self.native_session_id,
-                response=response,
-                notices=notices,
-                duration_seconds=elapsed,
-            )
+        elif stop_reason == "max_tokens":
+            error = "subagent reached its token limit; send a follow-up to continue"
+        elif stop_reason not in (None, "end_turn"):
+            error = f"{self.provider} subagent ended with stopReason={stop_reason}"
+            raw_error = f"stopReason={stop_reason}"
 
-        if stop_reason not in (None, "end_turn", "max_tokens"):
-            return turn_result(
-                ok=False,
-                session_id=self.native_session_id,
-                response=response,
-                error=f"{self.provider} subagent ended with stopReason={stop_reason}",
-                raw_error=f"stopReason={stop_reason}",
-                notices=notices,
-                duration_seconds=elapsed,
-            )
-
-        return turn_result(
-            ok=True,
+        result = turn_result(
+            ok=error is None,
             session_id=self.native_session_id,
             response=response,
+            error=error,
+            raw_error=raw_error,
             notices=notices,
             duration_seconds=elapsed,
         )
+        result["stop_reason"] = stop_reason
+        if stop_reason == "max_tokens":
+            result["status"] = "incomplete"
+        return result
 
 
 def make_driver(
@@ -1989,6 +1984,7 @@ def emit_turn_output(
             "turn": record.turns if record else 0,
             "ok": ok,
             "status": result.get("status") or ("completed" if ok else "failed"),
+            "stop_reason": result.get("stop_reason"),
             "response": result.get("response", ""),
             "error": result.get("error"),
             "raw_error": result.get("raw_error"),
@@ -2026,7 +2022,8 @@ def emit_turn_output(
         raw = result.get("raw_error")
         detail = f" ({raw})" if raw else ""
         print(f"error: {err}{detail}", file=sys.stderr)
-        return 1
+        if result.get("status") != "incomplete":
+            return 1
 
     assert record is not None
     header = (
@@ -2039,7 +2036,7 @@ def emit_turn_output(
         print(body)
     else:
         sys.stdout.write(body)
-    return 0
+    return 0 if ok else 1
 
 
 def allow_command(session_key: str, permission: Any) -> str:
@@ -2069,13 +2066,20 @@ def allow_command(session_key: str, permission: Any) -> str:
     return f"subagent allow {session_key} {shlex.quote(summary)}"
 
 
+def keep_turn(result: dict[str, Any]) -> bool:
+    """Successful, paused and truncated turns all have resumable state."""
+    return result.get("ok") or result.get("status") in (
+        "needs_permission", "incomplete"
+    )
+
+
 def update_record_after_turn(
     record: SessionRecord, result: dict[str, Any]
 ) -> None:
     """Persist what a finished (or paused) turn changed about the session."""
     if result.get("session_id"):
         record.session_id = str(result["session_id"])
-    if result.get("ok"):
+    if result.get("ok") or result.get("status") == "incomplete":
         record.turns += 1
     record.updated_at = now_iso()
     save_session(record)
@@ -2145,7 +2149,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 timeout=args.timeout,
                 permission_timeout=args.permission_timeout,
             )
-            if result.get("ok") or result.get("status") == "needs_permission":
+            if keep_turn(result):
                 if not result.get("session_id"):
                     raise SubagentError("provider returned no native session ID")
                 update_record_after_turn(record, result)
@@ -2243,7 +2247,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 permission_timeout=args.permission_timeout,
             )
 
-        if result.get("ok") or result.get("status") == "needs_permission":
+        if keep_turn(result):
             record.model = model
             record.effort = effort
             update_record_after_turn(record, result)
