@@ -14,6 +14,35 @@ zmodload -F zsh/stat b:zstat
 autoload -Uz add-zsh-hook add-zle-hook-widget
 
 #
+# === Teardown on Reload ===
+#
+
+# Sourcing this file again (by hand, or by prompt_hot_reload below when the
+# file changes) first removes everything the previous load defined, so names
+# deleted from this file don't linger. This relies on every function and
+# global defined here being named _prompt_* or _p_*. The exceptions are
+# prompt_hot_reload, which runs this teardown and so must survive it (zsh
+# keeps running a function's old body when it is redefined), and PROMPT,
+# RPROMPT and PROMPT2, which are reassigned below.
+() {
+  if [[ -n ${_prompt_async_fd-} ]]; then
+    zle -F "$_prompt_async_fd" 2>/dev/null
+    exec {_prompt_async_fd}<&-
+  fi
+  local hook
+  for hook in precmd preexec chpwd zshexit; do
+    add-zsh-hook -D $hook '_prompt_*'
+  done
+  if [[ -o interactive ]] && zmodload zsh/zle 2>/dev/null; then
+    for hook in line-init keymap-select line-pre-redraw; do
+      add-zle-hook-widget -D $hook '_prompt_*'
+    done
+  fi
+  unfunction -m '_prompt_*'
+  unset -m '_prompt_*' '_p_*'
+}
+
+#
 # === State ===
 #
 
@@ -41,14 +70,8 @@ typeset -g _prompt_cur_root=""
 typeset -gA _prompt_vcs_cache=()
 typeset -gA _prompt_jj_key_cache=()
 
-# Async zle -F state. If prompt.zsh is re-sourced while a refresh is in flight,
-# detach and close the previous worker fd before resetting state.
-if [[ -n ${_prompt_async_fd-} ]]; then
-  zle -F "$_prompt_async_fd" 2>/dev/null
-  exec {_prompt_async_fd}<&-
-fi
 typeset -g _prompt_async_fd=""
-typeset -gi _prompt_async_gen=$(( ${_prompt_async_gen:-0} + 1 ))
+typeset -gi _prompt_async_gen=0
 typeset -gi _prompt_async_pending=0
 
 # TTL caches for memory / battery (seconds)
@@ -771,3 +794,45 @@ else
   RPROMPT='${_p_right}'
 fi
 PROMPT2='%F{8}∙%f '
+
+#
+# === Hot Reload ===
+#
+
+typeset -g _prompt_src=${${(%):-%x}:A}
+
+# Sets REPLY to a fingerprint of this file and shell/format-path.sh. Editors
+# that save by renaming change the inode; others change the mtime or size.
+_prompt_src_key() {
+  emulate -L zsh
+  local -A st
+  local f
+  REPLY=""
+  for f in $_prompt_src $DOTFILES/shell/format-path.sh; do
+    zstat -H st -- $f 2>/dev/null && REPLY+="$st[inode].$st[mtime].$st[size] "
+  done
+}
+() { local REPLY; _prompt_src_key; typeset -g _prompt_src_loaded=$REPLY }
+
+# Reloads this file when it changes. Runs first in preexec, after Enter and
+# before the command, so the new code is in place before any per-command state
+# (start time, exit status) exists. zsh runs a snapshot of preexec_functions
+# and looks each name up when calling it, so the rest of this pass runs the
+# new definitions and silently skips removed ones. No `emulate -L` here: its
+# local_options would undo the options this file sets.
+prompt_hot_reload() {
+  local REPLY
+  _prompt_src_key
+  [[ $REPLY == "$_prompt_src_loaded" ]] && return 0
+  # Keep running the current version rather than load a broken file (say, a
+  # half-saved one); zsh -n prints the error, once per change.
+  if ! zsh -fn -- $_prompt_src; then
+    print -u2 "prompt.zsh not reloaded: fix the syntax error above"
+    _prompt_src_loaded=$REPLY
+    return 0
+  fi
+  source $DOTFILES/shell/format-path.sh
+  source $_prompt_src
+}
+typeset -ga preexec_functions
+preexec_functions=(prompt_hot_reload ${preexec_functions:#prompt_hot_reload})
