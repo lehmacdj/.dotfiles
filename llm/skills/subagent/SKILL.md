@@ -21,7 +21,7 @@ Every `spawn` prints a header line on `stdout` containing the session handle, fo
 Useful options on `spawn`:
 
 - `--name <alias>`: Attach a unique human-readable alias (for example `--name reviewer`) so follow-ups can address it by name or ID.
-- `--cwd <dir>`: Run in a specific directory instead of the current working directory. Use this only when targeting another repo or a worktree the user asked for; do not create worktrees unless asked.
+- `--cwd <dir>`: Run in a specific directory instead of the current working directory.
 - `--model <model>` / `--effort <level>`: Override the provider's default model or reasoning effort (passed straight through to the provider CLI).
 - `-f, --prompt-file <path>`: Read a long or multiline prompt from a file instead of passing it inline. Prefer `--prompt-file` over shell redirections or `$(...)` substitutions so command-prefix permission rules stay matched.
 - `--timeout <seconds>`: Bound how long to wait for a turn before terminating the worker (if a native session ID was already created, the session is saved so you can still resume or attach).
