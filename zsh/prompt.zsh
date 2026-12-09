@@ -233,10 +233,10 @@ _prompt_worker_jj() {
   done
 
   # ● (as for unstaged changes in git) when @ is an undescribed commit with
-  # changes; ✎ when @ has a description, i.e. a named commit is being edited
+  # changes; ~ when @ has a description, i.e. a named commit is being edited
   local flags=""
   (( dirty )) && flags+="●"
-  (( described )) && flags+="✎"
+  (( described )) && flags+="~"
   (( unpushed )) && flags+="*"
 
   local REPLY_BM=""
