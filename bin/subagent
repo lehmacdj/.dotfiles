@@ -92,7 +92,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "codex": ProviderSpec(
         name="codex",
         cli="codex",
-        preferred_modes=("agent", "workspace-write"),
+        preferred_modes=(),
         effort_config_id="reasoning_effort",
         acp_package="@agentclientprotocol/codex-acp",
         acp_bin="codex-acp",
@@ -1136,6 +1136,14 @@ class AcpDriver:
                         }
                     )
             else:
+                if self.provider == "codex" and obj.get("method") == "session/update":
+                    params = obj.get("params") or {}
+                    if params.get("sessionId") == self.native_session_id:
+                        update = params.get("update") or {}
+                        if update.get("sessionUpdate") == "current_mode_update":
+                            self._current_mode = update.get("currentModeId")
+                        elif update.get("sessionUpdate") == "config_option_update":
+                            self._capture_session_state(update)
                 updates.append(obj)
 
     def _capture_session_state(self, result: dict[str, Any]) -> None:
@@ -1154,7 +1162,7 @@ class AcpDriver:
                     for m in avail
                     if isinstance(m, dict) and m.get("id")
                 ]
-        if not self._available_modes:
+        if not isinstance(modes, dict) and isinstance(opts, list):
             for opt in self._config_options:
                 if opt.get("category") == "mode":
                     if isinstance(opt.get("currentValue"), str):
@@ -1235,7 +1243,7 @@ class AcpDriver:
 
     def _apply_options(self, model: str | None, effort: str | None) -> None:
         assert self.native_session_id is not None
-        if not self._mode_applied:
+        if self.spec.preferred_modes and not self._mode_applied:
             target_mode = self._target_mode()
             if self._current_mode != target_mode:
                 res, _, _ = self._rpc(
@@ -1262,6 +1270,7 @@ class AcpDriver:
             self._check_rpc_error(
                 res, f"{self.provider} acp could not set model {model!r}"
             )
+            self._capture_session_state(res.get("result") or {})
             self._applied_model = model
             self.model = model
 
@@ -1280,6 +1289,7 @@ class AcpDriver:
             self._check_rpc_error(
                 res, f"{self.provider} acp could not set effort {effort!r}"
             )
+            self._capture_session_state(res.get("result") or {})
             self._applied_effort = effort
             self.effort = effort
 
@@ -1290,6 +1300,18 @@ class AcpDriver:
         self._denied_in_turn = False
         self._ensure_started()
         self._apply_options(model, effort)
+        if self.provider == "codex":
+            # ACP exposes the mode ID. Named profiles carry display metadata
+            # only, so their names cannot establish a filesystem sandbox.
+            mode = self._current_mode
+            if mode == "agent-full-access":
+                raise SubagentError("Codex selected unrestricted full access", mode)
+            if mode not in ("agent", "workspace-write", "read-only"):
+                raise SubagentError(
+                    "cannot verify the active Codex sandbox from the adapter's "
+                    "mode report; the prompt was not sent",
+                    f"mode={mode!r}",
+                )
         assert self.native_session_id is not None
 
         res, updates, notices = self._rpc(
