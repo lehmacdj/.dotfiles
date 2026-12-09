@@ -97,12 +97,17 @@ def render(state):
         labels.append(tier.lower())
     parts.append(text(" ".join(filter(None, labels))))
 
-    if session_id := thread.get("id"):
-        parts.append(text(session_id, color="status-metadata"))
-
     children = [parts[0]]
     for part in parts[1:]:
         children.extend(["|", part])
+    if session_id := thread.get("id"):
+        version = state.get("app", {}).get("cli_version", "")
+        # Older Codex versions reject the entire tree if it contains a spacer.
+        release = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+.+)?", version)
+        separator = "|"
+        if release and tuple(map(int, release.groups())) >= (0, 175, 0):
+            separator = {"type": "spacer"}
+        children.extend([separator, text(session_id, color="status-metadata")])
     return {"type": "row", "props": {"gap": 1, "wrap": "wrap"}, "children": children}
 
 
