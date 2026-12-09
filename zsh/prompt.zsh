@@ -138,8 +138,7 @@ _prompt_format_vcs() {
   local -i conflict=${3:-0}
   label=${label//\%/%%}
   local out=""
-  [[ -n $label ]] && out+="%F{magenta}${label}%f"
-  [[ -n $flags ]] && out+="%F{yellow}${flags}%f"
+  [[ -n $label$flags ]] && out+="%F{magenta}${label}${flags}%f"
   (( conflict )) && out+="%F{red}!%f"
   if [[ -n $out ]]; then
     REPLY="%B${out}%b "
