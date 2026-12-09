@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 import errno
@@ -128,7 +128,7 @@ class SubagentError(Exception):
 class SessionRecord:
     id: str
     provider: str
-    session_id: str
+    session_id: str | None
     cwd: str
     model: str | None
     effort: str | None
@@ -281,23 +281,6 @@ def read_pending(session_key: str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def write_sid_hint(session_key: str, native_sid: str) -> None:
-    path = sid_hint_path(session_key)
-    try:
-        path.write_text(native_sid + "\n", encoding="utf-8")
-    except OSError:
-        pass
-
-
-def read_sid_hint(session_key: str) -> str | None:
-    path = sid_hint_path(session_key)
-    try:
-        val = path.read_text(encoding="utf-8").strip()
-        return val or None
-    except OSError:
-        return None
 
 
 def save_session(record: SessionRecord) -> None:
@@ -554,8 +537,7 @@ def worker_state(session_key: str) -> tuple[str, int | None]:
 
 
 @contextmanager
-def session_send_lock(session_key: str) -> Iterator[None]:
-    path = send_lock_path(session_key)
+def exclusive_lock(path: Path) -> Iterator[None]:
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -1500,6 +1482,14 @@ def run_worker_main(args: argparse.Namespace) -> int:
     request_count = 0
     # Set per turn by the request that started it.
     permission_timeout = DEFAULT_PERMISSION_TIMEOUT
+    def record_native_session(sid: str) -> None:
+        # The first-turn client holds the send lock while this callback runs.
+        record = load_session(args.id)
+        if record is None:
+            raise SubagentError(f"session {args.id!r} was removed")
+        record.session_id = sid
+        save_session(record)
+
     driver = make_driver(
         provider=args.provider,
         cwd=args.cwd,
@@ -1507,7 +1497,7 @@ def run_worker_main(args: argparse.Namespace) -> int:
         effort=args.effort,
         native_session_id=args.native_session_id,
         stderr_log=log_path(args.id),
-        on_session_id=lambda sid: write_sid_hint(args.id, sid),
+        on_session_id=record_native_session,
         on_child_pid=publish_pids,
     )
     idle_timeout = float(args.idle_timeout)
@@ -1829,10 +1819,6 @@ def start_worker(
     native_session_id: str | None,
     idle_timeout: float,
 ) -> int:
-    # Validate CLI availability, lazily install managed ACP adapters on first
-    # run, and trigger non-blocking refreshes before starting the worker timer.
-    resolve_acp_command(provider, allow_background_refresh=True)
-
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -2098,32 +2084,57 @@ def update_record_after_turn(
 def cmd_spawn(args: argparse.Namespace) -> int:
     prompt = read_prompt(args.prompt, args.prompt_file)
     cwd = resolve_cwd(args.cwd)
-    if args.name:
-        for existing in load_all_sessions():
-            if existing.name == args.name:
-                raise SubagentError(
-                    f"session name {args.name!r} is already in use",
-                    f"existing id: {existing.id}",
-                )
-
-    session_key = generate_id(args.provider)
     idle_timeout = (
         args.idle_timeout
         if args.idle_timeout is not None
         else default_idle_timeout()
     )
 
-    with session_send_lock(session_key):
-        worker_pid = start_worker(
-            session_key=session_key,
-            provider=args.provider,
-            cwd=cwd,
-            model=args.model,
-            effort=args.effort,
-            native_session_id=None,
-            idle_timeout=idle_timeout,
-        )
-
+    # Adapter installation can take minutes. Do it outside the registry lock.
+    resolve_acp_command(args.provider)
+    with ExitStack() as turn:
+        # Publish a ready worker before dispatch. The registry lock covers
+        # name/ID reservation; the send lock lasts through the first turn.
+        with exclusive_lock(base_state_dir() / "locks" / "registry.lock"):
+            session_key = generate_id(args.provider)
+            for existing in load_all_sessions():
+                if existing.name == session_key or (
+                    args.name and args.name in (existing.name, existing.id)
+                ):
+                    raise SubagentError(
+                        "session name or ID is already in use",
+                        f"existing id: {existing.id}, name: {existing.name!r}",
+                    )
+            turn.enter_context(exclusive_lock(send_lock_path(session_key)))
+            stamp = now_iso()
+            record = SessionRecord(
+                id=session_key,
+                provider=args.provider,
+                session_id=None,
+                cwd=cwd,
+                model=args.model,
+                effort=args.effort,
+                name=args.name,
+                turns=0,
+                summary=summarize_prompt(prompt),
+                created_at=stamp,
+                updated_at=stamp,
+                parent=os.environ.get(PARENT_ENV) or None,
+            )
+            worker_pid = start_worker(
+                session_key=session_key,
+                provider=args.provider,
+                cwd=cwd,
+                model=args.model,
+                effort=args.effort,
+                native_session_id=None,
+                idle_timeout=idle_timeout,
+            )
+            try:
+                save_session(record)
+            except BaseException:
+                stop_worker(session_key, holding_send_lock=True)
+                raise
         try:
             result = run_turn_on_worker(
                 session_key=session_key,
@@ -2134,64 +2145,25 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 timeout=args.timeout,
                 permission_timeout=args.permission_timeout,
             )
-        except SubagentError as exc:
+            if result.get("ok") or result.get("status") == "needs_permission":
+                if not result.get("session_id"):
+                    raise SubagentError("provider returned no native session ID")
+                update_record_after_turn(record, result)
+            else:
+                stop_worker(session_key, holding_send_lock=True)
+                session_path(session_key).unlink(missing_ok=True)
+                record = None
+        except BaseException as exc:
             stop_worker(session_key, holding_send_lock=True)
-            hint_sid = read_sid_hint(session_key)
-            if hint_sid and exc.detail in ("ETIMEDOUT", "SIGINT/TERM"):
-                stamp = now_iso()
-                save_session(
-                    SessionRecord(
-                        id=session_key,
-                        provider=args.provider,
-                        session_id=hint_sid,
-                        cwd=cwd,
-                        model=args.model,
-                        effort=args.effort,
-                        name=args.name,
-                        turns=0,
-                        summary=summarize_prompt(prompt),
-                        created_at=stamp,
-                        updated_at=stamp,
-                        parent=os.environ.get(PARENT_ENV) or None,
-                    )
-                )
+            saved = load_session(session_key)
+            if saved is None or not saved.session_id:
+                session_path(session_key).unlink(missing_ok=True)
+            elif isinstance(exc, SubagentError):
                 raise SubagentError(
                     f"{exc.message}; saved resumable session {session_key}",
-                    f"{exc.detail}, session_id={hint_sid}",
+                    exc.detail,
                 ) from exc
             raise
-        except Exception:
-            stop_worker(session_key, holding_send_lock=True)
-            raise
-
-        record: SessionRecord | None = None
-        paused = result.get("status") == "needs_permission"
-        if result.get("ok") or paused:
-            native_sid = result.get("session_id") or read_sid_hint(session_key)
-            if not native_sid:
-                stop_worker(session_key, holding_send_lock=True)
-                raise SubagentError(
-                    f"{args.provider} completed without returning a session ID",
-                    "cannot track resumable session",
-                )
-            stamp = now_iso()
-            record = SessionRecord(
-                id=session_key,
-                provider=args.provider,
-                session_id=str(native_sid),
-                cwd=cwd,
-                model=args.model,
-                effort=args.effort,
-                name=args.name,
-                turns=1 if result.get("ok") else 0,
-                summary=summarize_prompt(prompt),
-                created_at=stamp,
-                updated_at=stamp,
-                parent=os.environ.get(PARENT_ENV) or None,
-            )
-            save_session(record)
-        else:
-            stop_worker(session_key, holding_send_lock=True)
 
     return emit_turn_output(
         record=record,
@@ -2211,7 +2183,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         else default_idle_timeout()
     )
 
-    with session_send_lock(initial.id):
+    with exclusive_lock(send_lock_path(initial.id)):
         record = load_session(initial.id)
         if record is None:
             raise SubagentError(f"session {initial.id!r} was removed")
@@ -2223,10 +2195,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         model = args.model if args.model is not None else record.model
         effort = args.effort if args.effort is not None else record.effort
 
-        status, worker_pid = worker_state(record.id)
-        was_warm = status != "stopped"
-        if not was_warm:
-            worker_pid = start_worker(
+        def revive_worker() -> int:
+            if not record.session_id:
+                raise SubagentError("worker stopped before creating a native session")
+            resolve_acp_command(record.provider)
+            return start_worker(
                 session_key=record.id,
                 provider=record.provider,
                 cwd=record.cwd,
@@ -2235,6 +2208,11 @@ def cmd_send(args: argparse.Namespace) -> int:
                 native_session_id=record.session_id,
                 idle_timeout=idle_timeout,
             )
+
+        status, worker_pid = worker_state(record.id)
+        was_warm = status != "stopped"
+        if not was_warm:
+            worker_pid = revive_worker()
 
         try:
             result = run_turn_on_worker(
@@ -2254,15 +2232,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                     "ECONNREFUSED",
                 )
             stop_worker(record.id, holding_send_lock=True)
-            worker_pid = start_worker(
-                session_key=record.id,
-                provider=record.provider,
-                cwd=record.cwd,
-                model=model,
-                effort=effort,
-                native_session_id=record.session_id,
-                idle_timeout=idle_timeout,
-            )
+            worker_pid = revive_worker()
             result = run_turn_on_worker(
                 session_key=record.id,
                 worker_pid=worker_pid,
@@ -2290,7 +2260,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 def cmd_answer(args: argparse.Namespace) -> int:
     allow = args.command == "allow"
     record = resolve_session(args.id)
-    with session_send_lock(record.id):
+    with exclusive_lock(send_lock_path(record.id)):
         status, worker_pid = worker_state(record.id)
         if status != "needs-permission":
             raise SubagentError(
@@ -2421,6 +2391,9 @@ def cmd_attach(args: argparse.Namespace) -> int:
     spec = PROVIDER_SPECS.get(record.provider)
     if spec is None:
         raise SubagentError(f"unsupported provider {record.provider!r}")
+    record = load_session(record.id)
+    if record is None or not record.session_id:
+        raise SubagentError("worker stopped before creating a native session")
     cmd = spec.attach_cmd(record.session_id)
 
     if not shutil.which(cmd[0]):
@@ -2436,13 +2409,16 @@ def cmd_attach(args: argparse.Namespace) -> int:
 def cmd_rm(args: argparse.Namespace) -> int:
     for record in with_descendants(args.ids):
         stop_worker(record.id)
-        session_path(record.id).unlink(missing_ok=True)
-        log_path(record.id).unlink(missing_ok=True)
-        sid_hint_path(record.id).unlink(missing_ok=True)
-        pending_path(record.id).unlink(missing_ok=True)
-        if worker_state(record.id)[0] == "stopped":
-            worker_lock_path(record.id).unlink(missing_ok=True)
-            send_lock_path(record.id).unlink(missing_ok=True)
+        with exclusive_lock(send_lock_path(record.id)):
+            # A queued send may have revived the worker before we got the lock.
+            stop_worker(record.id, holding_send_lock=True)
+            session_path(record.id).unlink(missing_ok=True)
+            log_path(record.id).unlink(missing_ok=True)
+            sid_hint_path(record.id).unlink(missing_ok=True)
+            pending_path(record.id).unlink(missing_ok=True)
+            if worker_state(record.id)[0] == "stopped":
+                worker_lock_path(record.id).unlink(missing_ok=True)
+                send_lock_path(record.id).unlink(missing_ok=True)
         print(f"Removed {record.id}")
     return 0
 
