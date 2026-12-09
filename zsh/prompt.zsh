@@ -466,7 +466,7 @@ _prompt_build_left() {
 _prompt_build_right() {
   local nest_seg=""
   (( SHLVL > 1 )) && nest_seg='🪺 '
-  _p_right="${nest_seg}${_p_vcs_seg}${_p_dir_seg}${_p_mem_seg}${_p_batt_seg}${_p_dur_seg}at %B%F{yellow}%T%f%b"
+  _p_right="${nest_seg}${_p_dir_seg}${_p_vcs_seg}${_p_mem_seg}${_p_batt_seg}${_p_dur_seg}at %B%F{yellow}%T%f%b"
 }
 
 _prompt_update_dir() {
