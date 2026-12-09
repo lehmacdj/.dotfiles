@@ -9,9 +9,6 @@ input="$(cat)"
 # preserves empty fields so absent optional values don't shift later ones.
 mapfile -t fields < <(
   printf '%s' "$input" | jq -r '
-    def format_model:
-      sub("^(Gemini|Claude) "; "")
-      | sub(" ?\\((?<tag>[^)]+)\\)$"; " \(.tag | ascii_downcase)");
     def quota_prefix:
       if ((.model.display_name // .model.id // "") | test("claude|gpt"; "i"))
       then "3p"
@@ -25,7 +22,6 @@ mapfile -t fields < <(
 
     [
       (.conversation_id // .session_id // ""),
-      ((.model.display_name // "?") | format_model),
       (.workspace.current_dir // .cwd // "?"),
       (if (.context_window.used_percentage != null)
           and ((.context_window.context_window_size // 0) > 0)
@@ -38,23 +34,18 @@ mapfile -t fields < <(
       (.context_window.used_percentage // ""),
       (quota_used("\(quota_prefix)-5h") // ""),
       (quota_used("\(quota_prefix)-weekly") // ""),
-      (.cycle_mode // ""),
-      (.vim.mode // ""),
       (.terminal_width // 0)
     ] | .[]
   '
 )
 conversation_id="${fields[0]}"
-model="${fields[1]}"
-cwd="${fields[2]}"
-ctx_used="${fields[3]}"
-ctx_size="${fields[4]}"
-ctx_pct="${fields[5]}"
-five="${fields[6]}"
-seven="${fields[7]}"
-cycle_mode="${fields[8]}"
-vim_mode="${fields[9]}"
-term_width="${fields[10]}"
+cwd="${fields[1]}"
+ctx_used="${fields[2]}"
+ctx_size="${fields[3]}"
+ctx_pct="${fields[4]}"
+five="${fields[5]}"
+seven="${fields[6]}"
+term_width="${fields[7]}"
 
 dim=$'\033[2m'
 yellow=$'\033[33m'
@@ -100,17 +91,13 @@ if [[ -n "$seven" ]]; then
 fi
 
 # --- assemble, joining non-empty segments with " | " -----------------------
-# Order: context window, directory, usage limits, model, cycle mode, vim mode,
-# conversation id (dimmed).
+# Order: context window, directory, usage limits — with the conversation id
+# (dimmed) right-aligned on the last line when it fits.
 parts=()
 [[ -n "$ctx" ]] && parts+=("$ctx")
 parts+=("$dir")
 [[ -n "$five_seg" ]] && parts+=("$five_seg")
 [[ -n "$seven_seg" ]] && parts+=("$seven_seg")
-parts+=("$model")
-[[ -n "$cycle_mode" && "$cycle_mode" != "default" ]] && parts+=("$cycle_mode")
-[[ -n "$vim_mode" ]] && parts+=("$vim_mode")
-[[ -n "$conversation_id" ]] && parts+=("${dim}${conversation_id}${reset}")
 
 visible_len() {
   local stripped="${1//$'\033'\[*([0-9;])m/}"
@@ -135,6 +122,20 @@ for p in "${parts[@]}"; do
     line_len=$(( line_len + 3 + p_len ))
   fi
 done
+if [[ -n "$conversation_id" ]]; then
+  id_seg="${dim}${conversation_id}${reset}"
+  id_len=${#conversation_id}
+  if (( term_width > 0 && line_len + 2 + id_len <= term_width )); then
+    printf -v pad '%*s' $(( term_width - line_len - id_len )) ""
+    line+="${pad}${id_seg}"
+  elif (( term_width == 0 )); then
+    line+=" | ${id_seg}"
+  else
+    [[ -n "$out" ]] && out+=$'\n'
+    out+="$line"
+    line="$id_seg"
+  fi
+fi
 if [[ -n "$line" ]]; then
   [[ -n "$out" ]] && out+=$'\n'
   out+="$line"
