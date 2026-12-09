@@ -196,12 +196,13 @@ _prompt_jj_key() {
 _prompt_worker_jj() {
   emulate -L zsh
   local root=$1 out line
-  local -i dirty=0 unpushed=0 conflict=0
+  local -i dirty=0 described=0 unpushed=0 conflict=0
   local -a bookmarks=()
 
   # Uses shared `tug_from()` and `format_bookmark_name(commit, bookmark)`
   # from jj.symconfig/config.toml; falls back to alias-free query if unavailable.
-  local tmpl='if(current_working_copy && !empty, "D\n")'
+  local tmpl='if(current_working_copy && !empty && !description, "D\n")'
+  tmpl+=' ++ if(current_working_copy && description, "N\n")'
   tmpl+=' ++ if(current_working_copy && conflict, "C\n")'
   tmpl+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
   tmpl+=' ++ if(self.contained_in("tug_from()"), local_bookmarks.map(|b| "B:" ++ format_bookmark_name(self, b) ++ "\n").join(""))'
@@ -210,7 +211,8 @@ _prompt_worker_jj() {
       log --no-graph \
       -r '@ | tracked_remote_bookmarks() | tug_from()' \
       -T "$tmpl" 2>/dev/null); then
-    local fb='if(current_working_copy && !empty, "D\n")'
+    local fb='if(current_working_copy && !empty && !description, "D\n")'
+    fb+=' ++ if(current_working_copy && description, "N\n")'
     fb+=' ++ if(current_working_copy && conflict, "C\n")'
     fb+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
     fb+=' ++ if(self.contained_in("heads(::@ & bookmarks())"), local_bookmarks.map(|b| "B:" ++ b.name() ++ "\n").join(""))'
@@ -224,13 +226,17 @@ _prompt_worker_jj() {
     case $line in
       C)   conflict=1 ;;
       D)   dirty=1 ;;
+      N)   described=1 ;;
       U)   unpushed=1 ;;
       B:*) bookmarks+=("${line#B:}") ;;
     esac
   done
 
+  # ● (as for unstaged changes in git) when @ is an undescribed commit with
+  # changes; ✎ when @ has a description, i.e. a named commit is being edited
   local flags=""
-  (( dirty )) && flags+="+"
+  (( dirty )) && flags+="●"
+  (( described )) && flags+="✎"
   (( unpushed )) && flags+="*"
 
   local REPLY_BM=""
@@ -243,7 +249,7 @@ _prompt_worker_git() {
   emulate -L zsh
   local root=$1 out line
   local branch="" oid=""
-  local -i dirty=0 unpushed=0 conflict=0
+  local -i unstaged=0 staged=0 unpushed=0 conflict=0
 
   out=$(git -C "$root" --no-optional-locks \
     status --porcelain=v2 --branch 2>/dev/null) || { REPLY=""; return 1; }
@@ -263,10 +269,16 @@ _prompt_worker_git() {
         ;;
       "u "*)
         conflict=1
-        dirty=1
+        unstaged=1
         ;;
-      "1 "*|"2 "*|"? "*)
-        dirty=1
+      # "1 XY ..." / "2 XY ...": X is the index's status, Y the worktree's;
+      # "." means unchanged
+      "1 "*|"2 "*)
+        [[ ${line[3]} != . ]] && staged=1
+        [[ ${line[4]} != . ]] && unstaged=1
+        ;;
+      "? "*)
+        unstaged=1
         ;;
     esac
   done
@@ -288,8 +300,10 @@ _prompt_worker_git() {
     branch="${branch[1,$((max - 1))]}…"
   fi
 
+  # ● unstaged or untracked changes, + staged changes (both can show)
   local flags=""
-  (( dirty )) && flags+="+"
+  (( unstaged )) && flags+="●"
+  (( staged )) && flags+="+"
   (( unpushed )) && flags+="*"
   _prompt_format_vcs "$branch" "$flags" "$conflict"
 }
