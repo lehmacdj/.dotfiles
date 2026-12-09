@@ -164,6 +164,11 @@ if [ "$features" -ge 1 ]; then
     function codex_mapper { echo "$HOME/.codex/$1"; }
     linkfiles "" ".symcodex" 5 "codex_mapper"
 
+    # codex execpolicy rules
+    mkdir -p "$HOME/.codex/rules"
+    function codex_rules_mapper { echo "$HOME/.codex/rules/$1"; }
+    linkfiles "/llm/codex-rules" "" 1 "codex_rules_mapper" -type f -name "*.rules"
+
     # gemini configuration files
     mkdir -p "$HOME/.gemini"
     function gemini_mapper { echo "$HOME/.gemini/$1"; }

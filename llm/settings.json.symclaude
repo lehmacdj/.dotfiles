@@ -14,6 +14,7 @@
       "Bash(jj:*)",
       "Bash(grep:*)",
       "Bash(bd:*)",
+      "Bash(subagent:*)",
       "WebSearch",
       "WebFetch(domain:github.com)",
       "WebFetch(domain:raw.githubusercontent.com)"
@@ -62,6 +63,10 @@
   "sandbox": {
     "enabled": true,
     "autoAllowBashIfSandboxed": true,
+    "excludedCommands": [
+      "subagent",
+      "subagent *"
+    ],
     "network": {
       "allowLocalBinding": true
     },

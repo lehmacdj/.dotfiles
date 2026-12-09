@@ -2,6 +2,12 @@
   "allowNonWorkspaceAccess": true,
   "editorMode": "vim",
   "model": "Gemini 4 Neon (High)",
+  "permissions": {
+    "allow": [
+      "command(subagent)",
+      "unsandboxed(subagent)"
+    ]
+  },
   "statusLine": {
     "type": "command",
     "command": "~/.gemini/antigravity-cli/statusline.sh"

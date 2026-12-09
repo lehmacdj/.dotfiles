@@ -1,0 +1,13 @@
+prefix_rule(
+    pattern = ["subagent"],
+    decision = "allow",
+    justification = "Allow delegating via the subagent wrapper outside the Codex sandbox",
+    match = [
+        "subagent spawn claude 'Review auth.py'",
+        "subagent send claude-a1b2c3 'Add a test'",
+        "subagent list",
+    ],
+    not_match = [
+        "claude -p 'direct call'",
+    ],
+)

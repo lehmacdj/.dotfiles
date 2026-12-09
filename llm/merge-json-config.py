@@ -12,6 +12,10 @@ def merge(target, preferences):
     for key, value in preferences.items():
         if isinstance(value, dict) and isinstance(target.get(key), dict):
             merge(target[key], value)
+        elif isinstance(value, list) and isinstance(target.get(key), list):
+            for item in value:
+                if item not in target[key]:
+                    target[key].append(item)
         elif target.get(key) != value:
             target[key] = value
 
