@@ -1,0 +1,2052 @@
+#!/usr/bin/env python3
+"""Minimal headless wrapper with warm per-session workers for claude, codex, and agy."""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Iterator
+
+PROVIDERS = ("claude", "codex", "agy")
+DEFAULT_IDLE_TIMEOUT = 1800.0  # 30 minutes
+WORKER_START_TIMEOUT = 15.0
+CLIENT_READ_TIMEOUT = 5.0
+CHILD_STOP_GRACE = 3.0
+WORKER_STOP_GRACE = 6.0
+
+STRIPPED_ENV_KEYS = {
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+}
+STRIPPED_ENV_PREFIXES = (
+    "ANTIGRAVITY_",
+    "CODEX_SANDBOX",
+)
+
+_INITIALIZED_STATE_DIRS: set[Path] = set()
+
+
+class SubagentError(Exception):
+    """User-facing error with optional raw provider detail."""
+
+    def __init__(self, message: str, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.detail = detail
+
+    def format_text(self) -> str:
+        if self.detail:
+            return f"error: {self.message} ({self.detail})"
+        return f"error: {self.message}"
+
+
+@dataclass
+class SessionRecord:
+    id: str
+    provider: str
+    session_id: str
+    cwd: str
+    model: str | None
+    effort: str | None
+    name: str | None
+    turns: int
+    summary: str
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SessionRecord":
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+def now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def default_idle_timeout() -> float:
+    raw = os.environ.get("SUBAGENT_IDLE_TIMEOUT")
+    if not raw:
+        return DEFAULT_IDLE_TIMEOUT
+    try:
+        val = float(raw)
+        return val if val > 0 else DEFAULT_IDLE_TIMEOUT
+    except ValueError:
+        return DEFAULT_IDLE_TIMEOUT
+
+
+def base_state_dir() -> Path:
+    override = os.environ.get("SUBAGENT_STATE_DIR")
+    if override:
+        base = Path(override).expanduser()
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME")
+        root = Path(xdg).expanduser() if xdg else Path.home() / ".local/state"
+        base = root / "subagent"
+    resolved = base.resolve()
+    if resolved not in _INITIALIZED_STATE_DIRS:
+        for sub in (
+            resolved,
+            resolved / "sessions",
+            resolved / "s",
+            resolved / "logs",
+            resolved / "locks",
+        ):
+            sub.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(sub, 0o700)
+            except OSError:
+                pass
+        _INITIALIZED_STATE_DIRS.add(resolved)
+    return resolved
+
+
+def sessions_dir() -> Path:
+    return base_state_dir() / "sessions"
+
+
+def session_path(session_key: str) -> Path:
+    return sessions_dir() / f"{session_key}.json"
+
+
+def socket_path(session_key: str) -> Path:
+    candidate = base_state_dir() / "s" / f"{session_key}.sock"
+    if len(str(candidate).encode("utf-8")) < 100:
+        return candidate
+    digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"subagent-{os.getuid()}-{digest}.sock"
+
+
+def log_path(session_key: str) -> Path:
+    return base_state_dir() / "logs" / f"{session_key}.log"
+
+
+def worker_lock_path(session_key: str) -> Path:
+    return base_state_dir() / "locks" / f"{session_key}.worker.lock"
+
+
+def send_lock_path(session_key: str) -> Path:
+    return base_state_dir() / "locks" / f"{session_key}.send.lock"
+
+
+def sid_hint_path(session_key: str) -> Path:
+    return base_state_dir() / "locks" / f"{session_key}.sid"
+
+
+def write_sid_hint(session_key: str, native_sid: str) -> None:
+    path = sid_hint_path(session_key)
+    try:
+        path.write_text(native_sid + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_sid_hint(session_key: str) -> str | None:
+    path = sid_hint_path(session_key)
+    try:
+        val = path.read_text(encoding="utf-8").strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def save_session(record: SessionRecord) -> None:
+    path = session_path(record.id)
+    payload = json.dumps(asdict(record), indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def load_session(session_key: str) -> SessionRecord | None:
+    path = session_path(session_key)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return SessionRecord.from_dict(data)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def load_all_sessions() -> list[SessionRecord]:
+    records: list[SessionRecord] = []
+    for path in sorted(sessions_dir().glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            records.append(SessionRecord.from_dict(data))
+        except (OSError, TypeError, ValueError):
+            continue
+    records.sort(key=lambda r: r.updated_at, reverse=True)
+    return records
+
+
+def resolve_session(ref: str) -> SessionRecord:
+    records = load_all_sessions()
+    for rec in records:
+        if rec.id == ref:
+            return rec
+
+    by_name = [rec for rec in records if rec.name and rec.name == ref]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        ids = ", ".join(r.id for r in by_name)
+        raise SubagentError(
+            f"multiple sessions share name {ref!r}; use an explicit id",
+            f"matches: {ids}",
+        )
+
+    by_prefix = [rec for rec in records if rec.id.startswith(ref)]
+    if len(by_prefix) == 1:
+        return by_prefix[0]
+    if len(by_prefix) > 1:
+        ids = ", ".join(r.id for r in by_prefix)
+        raise SubagentError(
+            f"ambiguous session id prefix {ref!r}",
+            f"matches: {ids}",
+        )
+
+    raise SubagentError(
+        f"no subagent session found matching {ref!r}",
+        "run 'subagent list --all' to see saved sessions",
+    )
+
+
+def generate_id(provider: str) -> str:
+    for _ in range(16):
+        candidate = f"{provider}-{secrets.token_hex(3)}"
+        if not session_path(candidate).exists():
+            return candidate
+    return f"{provider}-{secrets.token_hex(6)}"
+
+
+def clean_child_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in STRIPPED_ENV_KEYS:
+            continue
+        if any(key.startswith(prefix) for prefix in STRIPPED_ENV_PREFIXES):
+            continue
+        env[key] = value
+    return env
+
+
+def resolve_cwd(raw_cwd: str | None) -> str:
+    path = Path(raw_cwd).expanduser() if raw_cwd else Path.cwd()
+    resolved = os.path.realpath(str(path))
+    if not os.path.isdir(resolved):
+        raise SubagentError(f"working directory does not exist: {resolved}")
+    return resolved
+
+
+def summarize_prompt(prompt: str, limit: int = 72) -> str:
+    first_line = " ".join(prompt.strip().splitlines()[:1]).strip()
+    if len(first_line) <= limit:
+        return first_line
+    return first_line[: limit - 1].rstrip() + "…"
+
+
+def read_prompt(prompt_arg: str | None, prompt_file: str | None) -> str:
+    if prompt_file is not None and prompt_arg not in (None, "-"):
+        raise SubagentError(
+            "provide either a positional prompt or --prompt-file, not both"
+        )
+    if prompt_file is not None:
+        try:
+            text = Path(prompt_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SubagentError(
+                f"could not read prompt file {prompt_file!r}", str(exc)
+            ) from exc
+    elif prompt_arg is not None and prompt_arg != "-":
+        text = prompt_arg
+    else:
+        if sys.stdin.isatty():
+            raise SubagentError(
+                "missing prompt; pass it as an argument, with --prompt-file, "
+                "or via stdin"
+            )
+        text = sys.stdin.read()
+
+    if not text.strip():
+        raise SubagentError("prompt is empty")
+    return text
+
+
+def terminate_process_group(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=CHILD_STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def read_log_tail(path: Path, limit: int = 600) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max(limit * 4, 4096)))
+            text = fh.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def turn_result(
+    *,
+    ok: bool,
+    session_id: str | None,
+    response: str = "",
+    error: str | None = None,
+    raw_error: str | None = None,
+    notices: list[str] | None = None,
+    duration_seconds: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "ok": ok,
+        "session_id": session_id,
+        "response": response,
+        "error": error,
+        "raw_error": raw_error,
+        "notices": list(notices or []),
+        "duration_seconds": duration_seconds,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Lock-based liveness and session serialization
+# ---------------------------------------------------------------------------
+
+
+def _is_lock_held(path: Path) -> tuple[bool, str]:
+    if not path.exists():
+        return False, ""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False, ""
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                content = os.pread(fd, 128, 0).decode("utf-8", errors="replace")
+            except OSError:
+                content = ""
+            return True, content.strip()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, ""
+    finally:
+        os.close(fd)
+
+
+def worker_pids(session_key: str) -> tuple[str, int | None, int | None]:
+    """Return ('stopped'|'warm'|'busy', worker_pid, child_pid) via flock."""
+    held, content = _is_lock_held(worker_lock_path(session_key))
+    if not held:
+        return "stopped", None, None
+    worker_pid: int | None = None
+    child_pid: int | None = None
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    if lines:
+        try:
+            worker_pid = int(lines[0])
+        except ValueError:
+            worker_pid = None
+    if len(lines) >= 2:
+        try:
+            child_pid = int(lines[1])
+        except ValueError:
+            child_pid = None
+    send_held, _ = _is_lock_held(send_lock_path(session_key))
+    return ("busy" if send_held else "warm"), worker_pid, child_pid
+
+
+def worker_state(session_key: str) -> tuple[str, int | None]:
+    status, pid, _ = worker_pids(session_key)
+    return status, pid
+
+
+@contextmanager
+def session_send_lock(session_key: str) -> Iterator[None]:
+    path = send_lock_path(session_key)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Persistent provider drivers (run inside the per-session worker process)
+# ---------------------------------------------------------------------------
+
+
+class BaseDriver:
+    provider: str
+
+    def __init__(
+        self,
+        cwd: str,
+        model: str | None,
+        effort: str | None,
+        native_session_id: str | None,
+        stderr_log: Path,
+        on_session_id: Callable[[str], None] | None = None,
+        on_child_pid: Callable[[int | None], None] | None = None,
+    ) -> None:
+        self.cwd = cwd
+        self.model = model
+        self.effort = effort
+        self.native_session_id = native_session_id
+        self.stderr_log = stderr_log
+        self._on_session_id = on_session_id
+        self._on_child_pid = on_child_pid
+        self.proc: subprocess.Popen[str] | None = None
+        self._stderr_fh: Any = None
+
+    def _record_session_id(self, sid: str) -> None:
+        self.native_session_id = sid
+        if self._on_session_id is not None:
+            self._on_session_id(sid)
+
+    def _spawn_proc(self, cmd: list[str]) -> subprocess.Popen[str]:
+        if not shutil.which(cmd[0]):
+            raise SubagentError(
+                f"provider CLI {cmd[0]!r} is not installed or not on PATH",
+                "ENOENT",
+            )
+        self._close_stderr()
+        self._stderr_fh = open(self.stderr_log, "a", encoding="utf-8")
+        self._stderr_fh.write(f"--- {now_iso()} {self.provider} ---\n")
+        self._stderr_fh.flush()
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=self.cwd,
+            env=clean_child_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_fh,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        if self._on_child_pid is not None:
+            self._on_child_pid(self.proc.pid)
+        return self.proc
+
+    def _close_stderr(self) -> None:
+        if self._stderr_fh is not None:
+            try:
+                self._stderr_fh.close()
+            except OSError:
+                pass
+            self._stderr_fh = None
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        terminate_process_group(self.proc)
+        self.proc = None
+        if self._on_child_pid is not None:
+            self._on_child_pid(None)
+        self._close_stderr()
+
+    def _read_json_line(self) -> dict[str, Any]:
+        assert self.proc is not None and self.proc.stdout is not None
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                rc = self.proc.poll()
+                tail = read_log_tail(self.stderr_log)
+                detail = f"exit={rc}"
+                if tail:
+                    detail = f"{detail}: {tail}"
+                raise SubagentError(
+                    f"{self.provider} worker process closed unexpectedly",
+                    detail,
+                )
+            text = line.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return obj
+
+    def run_turn(
+        self, prompt: str, model: str | None, effort: str | None
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class JsonRpcDriver(BaseDriver):
+    """Shared JSON-RPC line helpers for ACP and Codex app-server."""
+
+    def __init__(
+        self,
+        cwd: str,
+        model: str | None,
+        effort: str | None,
+        native_session_id: str | None,
+        stderr_log: Path,
+        on_session_id: Callable[[str], None] | None = None,
+        on_child_pid: Callable[[int | None], None] | None = None,
+    ) -> None:
+        super().__init__(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+        self._req_id = 0
+
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def _send_json(self, obj: dict[str, Any]) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(obj) + "\n")
+        self.proc.stdin.flush()
+
+    def _check_rpc_error(self, res: dict[str, Any], action: str) -> None:
+        if "error" in res:
+            err = res["error"]
+            msg = err.get("message", err) if isinstance(err, dict) else err
+            code = err.get("code") if isinstance(err, dict) else None
+            raise SubagentError(f"{action}: {msg}", f"code={code}")
+
+
+class ClaudeDriver(BaseDriver):
+    provider = "claude"
+
+    def _start(self) -> None:
+        cmd = [
+            "claude",
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "auto",
+            "--permission-prompts",
+            "none",
+        ]
+        if self.model:
+            cmd.extend(["--model", self.model])
+        if self.effort:
+            cmd.extend(["--effort", self.effort])
+        if self.native_session_id:
+            cmd.extend(["--resume", self.native_session_id])
+        self._spawn_proc(cmd)
+
+    def run_turn(
+        self, prompt: str, model: str | None, effort: str | None
+    ) -> dict[str, Any]:
+        config_changed = model != self.model or effort != self.effort
+        if not self.is_alive() or config_changed:
+            self.close()
+            self.model = model
+            self.effort = effort
+            self._start()
+
+        assert self.proc is not None and self.proc.stdin is not None
+        start = time.monotonic()
+        msg = {"type": "user", "message": {"role": "user", "content": prompt}}
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+        while True:
+            obj = self._read_json_line()
+            sid = obj.get("session_id")
+            if sid and not self.native_session_id:
+                self._record_session_id(str(sid))
+            if obj.get("type") != "result":
+                continue
+
+            elapsed = round(time.monotonic() - start, 2)
+            if sid:
+                self._record_session_id(str(sid))
+            result_text = str(obj.get("result") or "")
+            is_error = bool(obj.get("is_error"))
+            subtype = obj.get("subtype")
+
+            notices: list[str] = []
+            denials = obj.get("permission_denials") or []
+            if denials:
+                names = sorted(
+                    {
+                        str(d.get("tool_name", "unknown"))
+                        for d in denials
+                        if isinstance(d, dict)
+                    }
+                )
+                notices.append(
+                    f"claude denied {len(denials)} tool call(s): "
+                    f"{', '.join(names)}"
+                )
+
+            if is_error:
+                raw = result_text.strip() or f"subtype={subtype}"
+                return turn_result(
+                    ok=False,
+                    session_id=self.native_session_id,
+                    response=result_text,
+                    error=f"claude subagent failed ({raw})",
+                    raw_error=f"subtype={subtype}",
+                    notices=notices,
+                    duration_seconds=elapsed,
+                )
+
+            return turn_result(
+                ok=True,
+                session_id=self.native_session_id,
+                response=result_text,
+                notices=notices,
+                duration_seconds=elapsed,
+            )
+
+
+class AgyAcpDriver(JsonRpcDriver):
+    provider = "agy"
+
+    def __init__(
+        self,
+        cwd: str,
+        model: str | None,
+        effort: str | None,
+        native_session_id: str | None,
+        stderr_log: Path,
+        on_session_id: Callable[[str], None] | None = None,
+        on_child_pid: Callable[[int | None], None] | None = None,
+    ) -> None:
+        super().__init__(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+        self._mode_set = False
+        self._applied_model: str | None = None
+        self._applied_effort: str | None = None
+
+    def _reject_permission(
+        self, obj: dict[str, Any], notices: list[str]
+    ) -> None:
+        params = obj.get("params") or {}
+        tc = params.get("toolCall") or {}
+        tool_name = tc.get("name") or tc.get("title") or obj.get("method")
+        notices.append(f"agy denied permission request: {tool_name}")
+
+        options = params.get("options") or []
+        chosen_id: str | None = None
+        for preferred in ("reject_once", "reject_always"):
+            for opt in options:
+                if isinstance(opt, dict) and opt.get("kind") == preferred:
+                    if opt.get("optionId"):
+                        chosen_id = str(opt["optionId"])
+                        break
+            if chosen_id:
+                break
+
+        if chosen_id:
+            outcome: dict[str, Any] = {
+                "outcome": "selected",
+                "optionId": chosen_id,
+            }
+        else:
+            outcome = {"outcome": "cancelled"}
+        self._send_json(
+            {"jsonrpc": "2.0", "id": obj["id"], "result": {"outcome": outcome}}
+        )
+
+    def _rpc(
+        self, method: str, params: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+        req_id = self._next_id()
+        self._send_json(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        )
+        updates: list[dict[str, Any]] = []
+        notices: list[str] = []
+        while True:
+            obj = self._read_json_line()
+            if obj.get("id") == req_id and ("result" in obj or "error" in obj):
+                return obj, updates, notices
+            if "method" in obj and "id" in obj:
+                if obj.get("method") == "session/request_permission":
+                    self._reject_permission(obj, notices)
+                else:
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": obj["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": (
+                                    "unsupported ACP client request: "
+                                    f"{obj.get('method')}"
+                                ),
+                            },
+                        }
+                    )
+            else:
+                updates.append(obj)
+
+    def _ensure_started(self) -> None:
+        if self.is_alive() and self.native_session_id:
+            return
+        self.close()
+        self._mode_set = False
+        self._applied_model = None
+        self._applied_effort = None
+        self._spawn_proc(["agy", "acp", "--sandbox"])
+
+        init_res, _, _ = self._rpc(
+            "initialize", {"protocolVersion": 1, "clientCapabilities": {}}
+        )
+        self._check_rpc_error(init_res, "agy acp initialize failed")
+
+        if self.native_session_id:
+            params = {
+                "sessionId": self.native_session_id,
+                "cwd": self.cwd,
+                "mcpServers": [],
+            }
+            res, _, _ = self._rpc("session/resume", params)
+            if "error" in res:
+                res, _, _ = self._rpc("session/load", params)
+            self._check_rpc_error(res, "agy acp failed to resume session")
+        else:
+            res, _, _ = self._rpc(
+                "session/new", {"cwd": self.cwd, "mcpServers": []}
+            )
+            self._check_rpc_error(res, "agy acp session/new failed")
+            sid = (res.get("result") or {}).get("sessionId")
+            if not sid:
+                raise SubagentError("agy acp did not return a sessionId")
+            self._record_session_id(str(sid))
+
+    def _apply_options(self, model: str | None, effort: str | None) -> None:
+        assert self.native_session_id is not None
+        if not self._mode_set:
+            res, _, _ = self._rpc(
+                "session/set_mode",
+                {"sessionId": self.native_session_id, "modeId": "auto"},
+            )
+            self._check_rpc_error(res, "agy acp could not set auto mode")
+            self._mode_set = True
+
+        if model != self._applied_model and model is not None:
+            res, _, _ = self._rpc(
+                "session/set_config_option",
+                {
+                    "sessionId": self.native_session_id,
+                    "configId": "model",
+                    "value": model,
+                },
+            )
+            self._check_rpc_error(res, f"agy acp could not set model {model!r}")
+            self._applied_model = model
+            self.model = model
+
+        if effort != self._applied_effort and effort is not None:
+            res, _, _ = self._rpc(
+                "session/set_config_option",
+                {
+                    "sessionId": self.native_session_id,
+                    "configId": "thought_level",
+                    "value": effort,
+                },
+            )
+            self._check_rpc_error(
+                res, f"agy acp could not set effort {effort!r}"
+            )
+            self._applied_effort = effort
+            self.effort = effort
+
+    def run_turn(
+        self, prompt: str, model: str | None, effort: str | None
+    ) -> dict[str, Any]:
+        start = time.monotonic()
+        self._ensure_started()
+        self._apply_options(model, effort)
+        assert self.native_session_id is not None
+
+        res, updates, notices = self._rpc(
+            "session/prompt",
+            {
+                "sessionId": self.native_session_id,
+                "prompt": [{"type": "text", "text": prompt}],
+            },
+        )
+        elapsed = round(time.monotonic() - start, 2)
+
+        chunks: list[str] = []
+        for upd in updates:
+            if upd.get("method") != "session/update":
+                continue
+            body = (upd.get("params") or {}).get("update") or {}
+            if body.get("sessionUpdate") == "agent_message_chunk":
+                content = body.get("content") or {}
+                if content.get("type") == "text" and content.get("text"):
+                    chunks.append(str(content["text"]))
+        response = "".join(chunks)
+
+        if "error" in res:
+            err = res["error"]
+            return turn_result(
+                ok=False,
+                session_id=self.native_session_id,
+                response=response,
+                error=f"agy subagent failed: {err.get('message', err)}",
+                raw_error=f"code={err.get('code')}",
+                notices=notices,
+                duration_seconds=elapsed,
+            )
+
+        stop_reason = (res.get("result") or {}).get("stopReason")
+        if stop_reason not in (None, "end_turn", "max_tokens"):
+            return turn_result(
+                ok=False,
+                session_id=self.native_session_id,
+                response=response,
+                error=f"agy subagent ended with stopReason={stop_reason}",
+                raw_error=f"stopReason={stop_reason}",
+                notices=notices,
+                duration_seconds=elapsed,
+            )
+
+        return turn_result(
+            ok=True,
+            session_id=self.native_session_id,
+            response=response,
+            notices=notices,
+            duration_seconds=elapsed,
+        )
+
+
+class CodexAppServerDriver(JsonRpcDriver):
+    provider = "codex"
+
+    def __init__(
+        self,
+        cwd: str,
+        model: str | None,
+        effort: str | None,
+        native_session_id: str | None,
+        stderr_log: Path,
+        on_session_id: Callable[[str], None] | None = None,
+        on_child_pid: Callable[[int | None], None] | None = None,
+    ) -> None:
+        super().__init__(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+        self._thread_loaded = False
+
+    def _handle_server_request(
+        self, obj: dict[str, Any], notices: list[str]
+    ) -> None:
+        method = str(obj.get("method") or "")
+        req_id = obj["id"]
+        if method in (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ):
+            notices.append(f"codex denied approval request: {method}")
+            self._send_json(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"decision": "decline"}}
+            )
+        elif method in ("execCommandApproval", "applyPatchApproval"):
+            notices.append(f"codex denied approval request: {method}")
+            self._send_json(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"decision": "denied"}}
+            )
+        elif method == "mcpServer/elicitation/request":
+            notices.append(f"codex declined elicitation: {method}")
+            self._send_json(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"action": "decline"}}
+            )
+        elif method == "item/tool/requestUserInput":
+            notices.append(f"codex skipped user input request: {method}")
+            self._send_json(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"answers": {}}}
+            )
+        else:
+            notices.append(f"codex rejected unsupported request: {method}")
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": f"unsupported in headless subagent: {method}",
+                    },
+                }
+            )
+
+    def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        req_id = self._next_id()
+        self._send_json(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        )
+        notices: list[str] = []
+        while True:
+            obj = self._read_json_line()
+            if obj.get("id") == req_id and ("result" in obj or "error" in obj):
+                return obj
+            if "method" in obj and "id" in obj:
+                self._handle_server_request(obj, notices)
+
+    def _ensure_started(self, model: str | None) -> None:
+        if self.is_alive() and self._thread_loaded and self.native_session_id:
+            return
+        self.close()
+        self._thread_loaded = False
+        self._spawn_proc(["codex", "app-server", "--stdio"])
+
+        init_res = self._rpc(
+            "initialize",
+            {"clientInfo": {"name": "subagent", "version": "0.3.0"}},
+        )
+        self._check_rpc_error(init_res, "codex app-server initialize failed")
+        self._send_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        params: dict[str, Any] = {
+            "cwd": self.cwd,
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "auto_review",
+        }
+        if model:
+            params["model"] = model
+
+        if self.native_session_id:
+            params["threadId"] = self.native_session_id
+            res = self._rpc("thread/resume", params)
+        else:
+            res = self._rpc("thread/start", params)
+        self._check_rpc_error(res, "codex thread setup failed")
+
+        thread = (res.get("result") or {}).get("thread") or {}
+        tid = thread.get("id") or self.native_session_id
+        if not tid:
+            raise SubagentError("codex app-server did not return a thread id")
+        self._record_session_id(str(tid))
+        self._thread_loaded = True
+
+    def run_turn(
+        self, prompt: str, model: str | None, effort: str | None
+    ) -> dict[str, Any]:
+        start = time.monotonic()
+        self._ensure_started(model)
+        assert self.native_session_id is not None
+
+        self.model = model
+        self.effort = effort
+
+        turn_params: dict[str, Any] = {
+            "threadId": self.native_session_id,
+            "input": [{"type": "text", "text": prompt}],
+            "cwd": self.cwd,
+            "sandboxPolicy": {
+                "type": "workspaceWrite",
+                "writableRoots": [self.cwd],
+            },
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "auto_review",
+        }
+        if model:
+            turn_params["model"] = model
+        if effort:
+            turn_params["effort"] = effort
+
+        req_id = self._next_id()
+        self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "turn/start",
+                "params": turn_params,
+            }
+        )
+
+        notices: list[str] = []
+        messages: list[str] = []
+        errors: list[str] = []
+        turn_id: str | None = None
+
+        while True:
+            obj = self._read_json_line()
+
+            if obj.get("id") == req_id and ("result" in obj or "error" in obj):
+                if "error" in obj:
+                    err = obj["error"]
+                    elapsed = round(time.monotonic() - start, 2)
+                    return turn_result(
+                        ok=False,
+                        session_id=self.native_session_id,
+                        error=(
+                            f"codex turn/start failed: "
+                            f"{err.get('message', err)}"
+                        ),
+                        raw_error=f"code={err.get('code')}",
+                        notices=notices,
+                        duration_seconds=elapsed,
+                    )
+                turn_obj = (obj.get("result") or {}).get("turn") or {}
+                if turn_obj.get("id"):
+                    turn_id = str(turn_obj["id"])
+                continue
+
+            if "method" in obj and "id" in obj:
+                self._handle_server_request(obj, notices)
+                continue
+
+            method = obj.get("method")
+            params = obj.get("params") or {}
+            if method == "item/completed":
+                item = params.get("item") or {}
+                if item.get("type") == "agentMessage" and item.get("text"):
+                    messages.append(str(item["text"]))
+            elif method == "error":
+                if not params.get("willRetry"):
+                    err = params.get("error") or {}
+                    if err.get("message"):
+                        errors.append(str(err["message"]))
+            elif method == "turn/completed":
+                turn_obj = params.get("turn") or {}
+                if turn_id and turn_obj.get("id") and turn_obj["id"] != turn_id:
+                    continue
+                elapsed = round(time.monotonic() - start, 2)
+                status = str(turn_obj.get("status") or "")
+                response = messages[-1] if messages else ""
+                if status != "completed":
+                    err_obj = turn_obj.get("error") or {}
+                    err_msg = (
+                        err_obj.get("message")
+                        or (errors[-1] if errors else None)
+                        or f"status={status or 'unknown'}"
+                    )
+                    return turn_result(
+                        ok=False,
+                        session_id=self.native_session_id,
+                        response=response,
+                        error=f"codex subagent failed: {err_msg}",
+                        raw_error=f"status={status}",
+                        notices=notices,
+                        duration_seconds=elapsed,
+                    )
+                return turn_result(
+                    ok=True,
+                    session_id=self.native_session_id,
+                    response=response,
+                    notices=notices,
+                    duration_seconds=elapsed,
+                )
+
+
+def make_driver(
+    provider: str,
+    cwd: str,
+    model: str | None,
+    effort: str | None,
+    native_session_id: str | None,
+    stderr_log: Path,
+    on_session_id: Callable[[str], None] | None = None,
+    on_child_pid: Callable[[int | None], None] | None = None,
+) -> BaseDriver:
+    if provider == "claude":
+        return ClaudeDriver(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+    if provider == "agy":
+        return AgyAcpDriver(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+    if provider == "codex":
+        return CodexAppServerDriver(
+            cwd,
+            model,
+            effort,
+            native_session_id,
+            stderr_log,
+            on_session_id,
+            on_child_pid,
+        )
+    raise SubagentError(f"unsupported provider {provider!r}")
+
+
+# ---------------------------------------------------------------------------
+# Per-session worker daemon (Unix domain socket + flock liveness)
+# ---------------------------------------------------------------------------
+
+
+def recv_json_line(conn: socket.socket) -> dict[str, Any] | None:
+    chunks: list[bytes] = []
+    while True:
+        data = conn.recv(65536)
+        if not data:
+            break
+        chunks.append(data)
+        if b"\n" in data:
+            break
+    raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+    if not raw:
+        return None
+    return json.loads(raw.decode("utf-8"))
+
+
+def send_json_line(conn: socket.socket, obj: dict[str, Any]) -> None:
+    conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+
+def safe_send_json_line(conn: socket.socket, obj: dict[str, Any]) -> None:
+    try:
+        send_json_line(conn, obj)
+    except OSError:
+        pass
+
+
+def unlink_if_same_inode(path: Path, expected_ino: int | None) -> None:
+    if expected_ino is None:
+        return
+    try:
+        if path.stat().st_ino == expected_ino:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def run_worker_main(args: argparse.Namespace) -> int:
+    # Acquire exclusive worker lock first (retry briefly in case a status check
+    # momentarily holds it).
+    lock_file = worker_lock_path(args.id)
+    lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+    if not acquired:
+        os.close(lock_fd)
+        return 0
+
+    # Clear any stale PID from a previous worker before binding the socket.
+    os.ftruncate(lock_fd, 0)
+
+    def publish_pids(child_pid: int | None) -> None:
+        body = f"{os.getpid()}\n"
+        if child_pid is not None:
+            body += f"{child_pid}\n"
+        try:
+            os.ftruncate(lock_fd, 0)
+            os.pwrite(lock_fd, body.encode("utf-8"), 0)
+        except OSError:
+            pass
+
+    sock_file = socket_path(args.id)
+    bound_ino: int | None = None
+    srv: socket.socket | None = None
+    driver = make_driver(
+        provider=args.provider,
+        cwd=args.cwd,
+        model=args.model,
+        effort=args.effort,
+        native_session_id=args.native_session_id,
+        stderr_log=log_path(args.id),
+        on_session_id=lambda sid: write_sid_hint(args.id, sid),
+        on_child_pid=publish_pids,
+    )
+
+    def handle_term(_signum: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    try:
+        sock_file.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_file))
+        try:
+            os.chmod(sock_file, 0o600)
+        except OSError:
+            pass
+        srv.listen(4)
+        bound_ino = sock_file.stat().st_ino
+
+        # Publish PID only after the socket is bound and listening.
+        publish_pids(None)
+
+        idle_timeout = float(args.idle_timeout)
+        last_active = time.monotonic()
+
+        while True:
+            remaining = idle_timeout - (time.monotonic() - last_active)
+            poll_wait = max(0.0, min(remaining, 5.0))
+            try:
+                ready, _, _ = select.select([srv], [], [], poll_wait)
+            except InterruptedError:
+                continue
+
+            if not ready:
+                if time.monotonic() - last_active >= idle_timeout:
+                    # Stay up if a client already holds send.lock and is about
+                    # to connect.
+                    send_held, _ = _is_lock_held(send_lock_path(args.id))
+                    if send_held:
+                        last_active = time.monotonic()
+                        continue
+                    break
+                try:
+                    if sock_file.stat().st_ino != bound_ino:
+                        break
+                except OSError:
+                    break
+                if driver.proc is not None and not driver.is_alive():
+                    break
+                continue
+
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+
+            with conn:
+                conn.settimeout(CLIENT_READ_TIMEOUT)
+                try:
+                    req = recv_json_line(conn)
+                except (OSError, ValueError):
+                    continue
+                if not req:
+                    continue
+                conn.settimeout(None)
+
+                op = req.get("op")
+                if op == "stop":
+                    safe_send_json_line(conn, {"ok": True})
+                    break
+
+                if op == "turn":
+                    last_active = time.monotonic()
+                    try:
+                        res = driver.run_turn(
+                            prompt=str(req["prompt"]),
+                            model=req.get("model"),
+                            effort=req.get("effort"),
+                        )
+                    except SubagentError as exc:
+                        res = turn_result(
+                            ok=False,
+                            session_id=driver.native_session_id,
+                            error=exc.message,
+                            raw_error=exc.detail,
+                        )
+                        driver.close()
+                    except Exception as exc:
+                        res = turn_result(
+                            ok=False,
+                            session_id=driver.native_session_id,
+                            error=f"{args.provider} worker error: {exc}",
+                            raw_error=type(exc).__name__,
+                        )
+                        driver.close()
+
+                    last_active = time.monotonic()
+                    safe_send_json_line(conn, res)
+    except SystemExit:
+        pass
+    finally:
+        driver.close()
+        if srv is not None:
+            srv.close()
+        unlink_if_same_inode(sock_file, bound_ino)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Client helpers for talking to per-session workers
+# ---------------------------------------------------------------------------
+
+
+def wait_worker_stopped(session_key: str, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, _ = worker_state(session_key)
+        if status == "stopped":
+            return True
+        time.sleep(0.05)
+    return worker_state(session_key)[0] == "stopped"
+
+
+def kill_worker_hard(session_key: str, pid: int | None = None) -> None:
+    _, cur_pid, child_pid = worker_pids(session_key)
+    target_pid = cur_pid if cur_pid is not None else pid
+    if isinstance(target_pid, int):
+        try:
+            os.killpg(target_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not wait_worker_stopped(session_key, timeout=WORKER_STOP_GRACE):
+            # Re-read child_pid in case it spawned just before SIGTERM, then
+            # SIGKILL both process groups so no provider can outlive the worker.
+            _, _, latest_child = worker_pids(session_key)
+            for pgid in {
+                p for p in (target_pid, child_pid, latest_child) if isinstance(p, int)
+            }:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            wait_worker_stopped(session_key, timeout=1.0)
+    if worker_state(session_key)[0] == "stopped":
+        socket_path(session_key).unlink(missing_ok=True)
+
+
+def stop_worker(
+    session_key: str, *, holding_send_lock: bool = False
+) -> bool:
+    status, pid, _ = worker_pids(session_key)
+    if status == "stopped":
+        socket_path(session_key).unlink(missing_ok=True)
+        return False
+
+    if status == "warm" or holding_send_lock:
+        sock_file = socket_path(session_key)
+        try:
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.settimeout(1.0)
+            try:
+                conn.connect(str(sock_file))
+                send_json_line(conn, {"op": "stop"})
+                recv_json_line(conn)
+            finally:
+                conn.close()
+        except (OSError, ValueError):
+            pass
+        if wait_worker_stopped(session_key, timeout=WORKER_STOP_GRACE):
+            return True
+
+    kill_worker_hard(session_key, pid)
+    return True
+
+
+def start_worker(
+    session_key: str,
+    provider: str,
+    cwd: str,
+    model: str | None,
+    effort: str | None,
+    native_session_id: str | None,
+    idle_timeout: float,
+) -> int:
+    if not shutil.which(provider):
+        raise SubagentError(
+            f"provider CLI {provider!r} is not installed or not on PATH",
+            "ENOENT",
+        )
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_worker",
+        "--id",
+        session_key,
+        "--provider",
+        provider,
+        "--cwd",
+        cwd,
+        "--idle-timeout",
+        str(idle_timeout),
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    if effort:
+        cmd.extend(["--effort", effort])
+    if native_session_id:
+        cmd.extend(["--native-session-id", native_session_id])
+
+    worker_log = log_path(session_key)
+    with open(worker_log, "a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + WORKER_START_TIMEOUT
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = read_log_tail(worker_log)
+            detail = f"exit={proc.returncode}"
+            if tail:
+                detail = f"{detail}: {tail}"
+            raise SubagentError(
+                f"failed to start {provider} background worker", detail
+            )
+        status, pid = worker_state(session_key)
+        if status != "stopped" and pid is not None:
+            return pid
+        time.sleep(0.05)
+
+    terminate_process_group(proc)
+    tail = read_log_tail(worker_log)
+    detail = f"ETIMEDOUT: {tail}" if tail else "ETIMEDOUT"
+    raise SubagentError(
+        f"timed out waiting for {provider} worker to initialize", detail
+    )
+
+
+class ConnectFailed(OSError):
+    """Raised when connecting to a worker socket fails before sending data."""
+
+
+def run_turn_on_worker(
+    session_key: str,
+    worker_pid: int | None,
+    prompt: str,
+    model: str | None,
+    effort: str | None,
+    timeout: float | None,
+) -> dict[str, Any]:
+    sock_file = socket_path(session_key)
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if timeout is not None:
+        conn.settimeout(timeout)
+
+    try:
+        conn.connect(str(sock_file))
+    except OSError as exc:
+        conn.close()
+        raise ConnectFailed(str(exc)) from exc
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    interrupted = False
+
+    def handle_cancel(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+        kill_worker_hard(session_key, worker_pid)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handle_cancel)
+    signal.signal(signal.SIGTERM, handle_cancel)
+    try:
+        send_json_line(
+            conn,
+            {
+                "op": "turn",
+                "prompt": prompt,
+                "model": model,
+                "effort": effort,
+            },
+        )
+        resp = recv_json_line(conn)
+        if resp is None:
+            raise SubagentError(
+                "subagent worker stopped or closed before replying", "EOF"
+            )
+        return resp
+    except socket.timeout as exc:
+        kill_worker_hard(session_key, worker_pid)
+        raise SubagentError(
+            f"subagent timed out after {timeout:g}s (worker terminated)",
+            "ETIMEDOUT",
+        ) from exc
+    except KeyboardInterrupt as exc:
+        if interrupted:
+            raise SubagentError(
+                "subagent interrupted (worker terminated)", "SIGINT/TERM"
+            ) from exc
+        raise
+    finally:
+        conn.close()
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+# ---------------------------------------------------------------------------
+# CLI subcommands
+# ---------------------------------------------------------------------------
+
+
+def emit_turn_output(
+    record: SessionRecord | None,
+    provider: str,
+    cwd: str,
+    result: dict[str, Any],
+    as_json: bool,
+) -> int:
+    notices = list(result.get("notices") or [])
+    for notice in notices:
+        print(f"notice: {notice}", file=sys.stderr)
+
+    ok = bool(result.get("ok"))
+    if as_json:
+        payload = {
+            "id": record.id if record else None,
+            "provider": provider,
+            "session_id": result.get("session_id"),
+            "cwd": cwd,
+            "turn": record.turns if record else 0,
+            "ok": ok,
+            "response": result.get("response", ""),
+            "error": result.get("error"),
+            "raw_error": result.get("raw_error"),
+            "notices": notices,
+            "duration_seconds": result.get("duration_seconds", 0.0),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if ok else 1
+
+    if not ok:
+        err = result.get("error") or f"{provider} subagent failed"
+        raw = result.get("raw_error")
+        detail = f" ({raw})" if raw else ""
+        print(f"error: {err}{detail}", file=sys.stderr)
+        return 1
+
+    assert record is not None
+    header = (
+        f"[subagent id={record.id} provider={record.provider} "
+        f"turn={record.turns}]"
+    )
+    print(header)
+    body = str(result.get("response") or "")
+    if body and not body.endswith("\n"):
+        print(body)
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    prompt = read_prompt(args.prompt, args.prompt_file)
+    cwd = resolve_cwd(args.cwd)
+    if args.name:
+        for existing in load_all_sessions():
+            if existing.name == args.name:
+                raise SubagentError(
+                    f"session name {args.name!r} is already in use",
+                    f"existing id: {existing.id}",
+                )
+
+    session_key = generate_id(args.provider)
+    idle_timeout = (
+        args.idle_timeout
+        if args.idle_timeout is not None
+        else default_idle_timeout()
+    )
+
+    with session_send_lock(session_key):
+        worker_pid = start_worker(
+            session_key=session_key,
+            provider=args.provider,
+            cwd=cwd,
+            model=args.model,
+            effort=args.effort,
+            native_session_id=None,
+            idle_timeout=idle_timeout,
+        )
+
+        try:
+            result = run_turn_on_worker(
+                session_key=session_key,
+                worker_pid=worker_pid,
+                prompt=prompt,
+                model=args.model,
+                effort=args.effort,
+                timeout=args.timeout,
+            )
+        except SubagentError as exc:
+            stop_worker(session_key, holding_send_lock=True)
+            hint_sid = read_sid_hint(session_key)
+            if hint_sid and exc.detail in ("ETIMEDOUT", "SIGINT/TERM"):
+                stamp = now_iso()
+                save_session(
+                    SessionRecord(
+                        id=session_key,
+                        provider=args.provider,
+                        session_id=hint_sid,
+                        cwd=cwd,
+                        model=args.model,
+                        effort=args.effort,
+                        name=args.name,
+                        turns=0,
+                        summary=summarize_prompt(prompt),
+                        created_at=stamp,
+                        updated_at=stamp,
+                    )
+                )
+                raise SubagentError(
+                    f"{exc.message}; saved resumable session {session_key}",
+                    f"{exc.detail}, session_id={hint_sid}",
+                ) from exc
+            raise
+        except Exception:
+            stop_worker(session_key, holding_send_lock=True)
+            raise
+
+        record: SessionRecord | None = None
+        if result.get("ok"):
+            native_sid = result.get("session_id") or read_sid_hint(session_key)
+            if not native_sid:
+                stop_worker(session_key, holding_send_lock=True)
+                raise SubagentError(
+                    f"{args.provider} completed without returning a session ID",
+                    "cannot track resumable session",
+                )
+            stamp = now_iso()
+            record = SessionRecord(
+                id=session_key,
+                provider=args.provider,
+                session_id=str(native_sid),
+                cwd=cwd,
+                model=args.model,
+                effort=args.effort,
+                name=args.name,
+                turns=1,
+                summary=summarize_prompt(prompt),
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            save_session(record)
+        else:
+            stop_worker(session_key, holding_send_lock=True)
+
+    return emit_turn_output(
+        record=record,
+        provider=args.provider,
+        cwd=cwd,
+        result=result,
+        as_json=args.json,
+    )
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    initial = resolve_session(args.id)
+    prompt = read_prompt(args.prompt, args.prompt_file)
+    idle_timeout = (
+        args.idle_timeout
+        if args.idle_timeout is not None
+        else default_idle_timeout()
+    )
+
+    with session_send_lock(initial.id):
+        record = load_session(initial.id)
+        if record is None:
+            raise SubagentError(f"session {initial.id!r} was removed")
+        if not os.path.isdir(record.cwd):
+            raise SubagentError(
+                f"saved working directory no longer exists: {record.cwd}"
+            )
+
+        model = args.model if args.model is not None else record.model
+        effort = args.effort if args.effort is not None else record.effort
+
+        status, worker_pid = worker_state(record.id)
+        was_warm = status != "stopped"
+        if not was_warm:
+            worker_pid = start_worker(
+                session_key=record.id,
+                provider=record.provider,
+                cwd=record.cwd,
+                model=model,
+                effort=effort,
+                native_session_id=record.session_id,
+                idle_timeout=idle_timeout,
+            )
+
+        try:
+            result = run_turn_on_worker(
+                session_key=record.id,
+                worker_pid=worker_pid,
+                prompt=prompt,
+                model=model,
+                effort=effort,
+                timeout=args.timeout,
+            )
+        except ConnectFailed:
+            # Worker exited before we connected; prompt was never sent, safe to revive.
+            if not was_warm:
+                raise SubagentError(
+                    f"could not connect to {record.provider} worker",
+                    "ECONNREFUSED",
+                )
+            stop_worker(record.id, holding_send_lock=True)
+            worker_pid = start_worker(
+                session_key=record.id,
+                provider=record.provider,
+                cwd=record.cwd,
+                model=model,
+                effort=effort,
+                native_session_id=record.session_id,
+                idle_timeout=idle_timeout,
+            )
+            result = run_turn_on_worker(
+                session_key=record.id,
+                worker_pid=worker_pid,
+                prompt=prompt,
+                model=model,
+                effort=effort,
+                timeout=args.timeout,
+            )
+
+        if result.get("ok"):
+            if result.get("session_id"):
+                record.session_id = str(result["session_id"])
+            record.model = model
+            record.effort = effort
+            record.turns += 1
+            record.updated_at = now_iso()
+            save_session(record)
+
+    return emit_turn_output(
+        record=record,
+        provider=record.provider,
+        cwd=record.cwd,
+        result=result,
+        as_json=args.json,
+    )
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    records = load_all_sessions()
+    if not args.all:
+        target_cwd = resolve_cwd(args.cwd)
+        records = [r for r in records if r.cwd == target_cwd]
+
+    enriched = []
+    for rec in records:
+        status, pid = worker_state(rec.id)
+        item = asdict(rec)
+        item["status"] = status
+        item["worker_pid"] = pid
+        enriched.append((rec, item))
+
+    if args.json:
+        print(json.dumps([item for _, item in enriched], indent=2))
+        return 0
+
+    if not enriched:
+        print("No saved subagent sessions.")
+        return 0
+
+    for rec, item in enriched:
+        label = f" ({rec.name})" if rec.name else ""
+        location = f"  [{rec.cwd}]" if args.all else ""
+        print(
+            f"{rec.id}{label}  {rec.provider:<6}  {item['status']:<7}  "
+            f"turns={rec.turns}  {rec.updated_at}  {rec.summary}{location}"
+        )
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    record = resolve_session(args.id)
+    status, pid = worker_state(record.id)
+    data = asdict(record)
+    data["status"] = status
+    if pid is not None:
+        data["worker_pid"] = pid
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    for key, value in data.items():
+        if value is not None:
+            print(f"{key}: {value}")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    if args.all:
+        stopped = 0
+        for rec in load_all_sessions():
+            if stop_worker(rec.id):
+                print(f"Stopped {rec.id}")
+                stopped += 1
+        if stopped == 0:
+            print("No running subagent workers.")
+        return 0
+
+    if not args.id:
+        raise SubagentError("provide a session ID or --all")
+    record = resolve_session(args.id)
+    if stop_worker(record.id):
+        print(f"Stopped {record.id}")
+    else:
+        print(f"{record.id} is already stopped.")
+    return 0
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    record = resolve_session(args.id)
+    if not os.path.isdir(record.cwd):
+        raise SubagentError(
+            f"saved working directory no longer exists: {record.cwd}"
+        )
+    stop_worker(record.id)
+
+    if record.provider == "claude":
+        cmd = ["claude", "--resume", record.session_id]
+    elif record.provider == "codex":
+        cmd = ["codex", "resume", record.session_id]
+    elif record.provider == "agy":
+        cmd = ["agy", "--conversation", record.session_id]
+    else:
+        raise SubagentError(f"unsupported provider {record.provider!r}")
+
+    if not shutil.which(cmd[0]):
+        raise SubagentError(
+            f"provider CLI {cmd[0]!r} is not installed or not on PATH",
+            "ENOENT",
+        )
+    os.chdir(record.cwd)
+    os.execvpe(cmd[0], cmd, clean_child_env())
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    record = resolve_session(args.id)
+    stop_worker(record.id)
+    session_path(record.id).unlink(missing_ok=True)
+    log_path(record.id).unlink(missing_ok=True)
+    sid_hint_path(record.id).unlink(missing_ok=True)
+    if worker_state(record.id)[0] == "stopped":
+        worker_lock_path(record.id).unlink(missing_ok=True)
+        send_lock_path(record.id).unlink(missing_ok=True)
+    print(f"Removed {record.id}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="subagent",
+        description=(
+            "Spawn and message persistent claude, codex, and agy subagents "
+            "with consistent auto permissions."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_spawn = sub.add_parser("spawn", help="Start a new subagent session")
+    p_spawn.add_argument("provider", choices=PROVIDERS, help="Target provider")
+    p_spawn.add_argument(
+        "prompt",
+        nargs="?",
+        help="Initial prompt (omit or pass '-' to read from stdin)",
+    )
+    p_spawn.add_argument(
+        "-f", "--prompt-file", help="Read prompt text from a file"
+    )
+    p_spawn.add_argument(
+        "--cwd", help="Working directory (defaults to current directory)"
+    )
+    p_spawn.add_argument("--model", help="Override the provider's model")
+    p_spawn.add_argument(
+        "--effort",
+        help="Override the provider's reasoning effort level",
+    )
+    p_spawn.add_argument(
+        "--name", help="Optional unique human-readable alias for this session"
+    )
+    p_spawn.add_argument(
+        "--timeout", type=float, help="Maximum seconds to wait for completion"
+    )
+    p_spawn.add_argument(
+        "--idle-timeout",
+        type=float,
+        help="Idle seconds before background worker exits (default: 1800)",
+    )
+    p_spawn.add_argument(
+        "--json", action="store_true", help="Emit JSON output"
+    )
+    p_spawn.set_defaults(func=cmd_spawn)
+
+    p_send = sub.add_parser(
+        "send", help="Send a follow-up message to an existing subagent"
+    )
+    p_send.add_argument("id", help="Session ID, unique prefix, or name")
+    p_send.add_argument(
+        "prompt",
+        nargs="?",
+        help="Follow-up prompt (omit or pass '-' to read from stdin)",
+    )
+    p_send.add_argument(
+        "-f", "--prompt-file", help="Read prompt text from a file"
+    )
+    p_send.add_argument("--model", help="Override the provider's model")
+    p_send.add_argument(
+        "--effort",
+        help="Override the provider's reasoning effort level",
+    )
+    p_send.add_argument(
+        "--timeout", type=float, help="Maximum seconds to wait for completion"
+    )
+    p_send.add_argument(
+        "--idle-timeout",
+        type=float,
+        help="Idle seconds before revived worker exits (default: 1800)",
+    )
+    p_send.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_send.set_defaults(func=cmd_send)
+
+    p_list = sub.add_parser("list", help="List saved subagent sessions")
+    p_list.add_argument(
+        "--cwd", help="Filter to a specific working directory (default: cwd)"
+    )
+    p_list.add_argument(
+        "--all", action="store_true", help="Show sessions from all directories"
+    )
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="Show metadata for a saved session")
+    p_show.add_argument("id", help="Session ID, unique prefix, or name")
+    p_show.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_show.set_defaults(func=cmd_show)
+
+    p_stop = sub.add_parser(
+        "stop", help="Stop background worker(s) while keeping session history"
+    )
+    p_stop.add_argument("id", nargs="?", help="Session ID, prefix, or name")
+    p_stop.add_argument(
+        "--all", action="store_true", help="Stop all running workers"
+    )
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_attach = sub.add_parser(
+        "attach", help="Take over a session interactively in its native CLI"
+    )
+    p_attach.add_argument("id", help="Session ID, unique prefix, or name")
+    p_attach.set_defaults(func=cmd_attach)
+
+    p_rm = sub.add_parser("rm", help="Stop and forget a saved subagent session")
+    p_rm.add_argument("id", help="Session ID, unique prefix, or name")
+    p_rm.set_defaults(func=cmd_rm)
+
+    # Internal command spawned in the background per active session.
+    p_worker = sub.add_parser("_worker", help=argparse.SUPPRESS)
+    p_worker.add_argument("--id", required=True)
+    p_worker.add_argument("--provider", choices=PROVIDERS, required=True)
+    p_worker.add_argument("--cwd", required=True)
+    p_worker.add_argument("--model")
+    p_worker.add_argument("--effort")
+    p_worker.add_argument("--native-session-id")
+    p_worker.add_argument(
+        "--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT
+    )
+    p_worker.set_defaults(func=run_worker_main)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except SubagentError as exc:
+        print(exc.format_text(), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
