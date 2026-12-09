@@ -4,8 +4,7 @@
   "model": "Gemini 4 Neon (High)",
   "permissions": {
     "allow": [
-      "command(subagent)",
-      "unsandboxed(subagent)"
+      "command(subagent)"
     ]
   },
   "statusLine": {
