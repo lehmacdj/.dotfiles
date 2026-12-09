@@ -1576,6 +1576,8 @@ def run_worker_main(args: argparse.Namespace) -> int:
                     conn.close()
                     continue
                 allow = bool(req.get("allow"))
+                # allow must repeat the request verbatim; see allow_command
+                # for why. deny needs no check: refusing is always safe.
                 if allow and req.get("summary") != request["summary"]:
                     safe_send_json_line(
                         conn,
@@ -2028,6 +2030,28 @@ def emit_turn_output(
 
 
 def allow_command(session_key: str, permission: Any) -> str:
+    """The command that approves a pending request: it repeats the request.
+
+    Why the request's text rather than just a request id:
+
+    - Whoever reviews `subagent allow` usually sees only the command, not the
+      output that described the request. Claude Code's auto mode classifier
+      reads user messages, CLAUDE.md and tool calls, and its docs do not list
+      tool results among its inputs
+      (https://code.claude.com/docs/en/permission-modes, "How the classifier
+      evaluates actions"); a person reading a permission prompt or a
+      transcript is in the same position. With only an id it could not tell
+      what it approves. That review is the point of leaving `allow` off the
+      allowlists, so the command has to carry what it approves.
+    - The worker refuses an `allow` whose text differs from the pending
+      request, which ties the approval to the request that was reviewed. Ids
+      alone would not: they restart at req-1 with every worker, so a stale or
+      mistyped `allow` could approve a different request.
+
+    Costs: requests with quotes need ugly shell quoting (hence this helper
+    prints it ready to copy), and requests longer than SUMMARY_LIMIT are cut
+    off with "…", so their tail is not reviewed.
+    """
     summary = permission.get("summary", "") if isinstance(permission, dict) else ""
     return f"subagent allow {session_key} {shlex.quote(summary)}"
 
