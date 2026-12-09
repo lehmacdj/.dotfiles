@@ -3,7 +3,7 @@ name: subagent
 description: Delegate tasks to and send follow-up messages to claude, codex, or agy as headless subagents via the `subagent` CLI. Use whenever delegating work across providers, asking another provider for a second opinion or implementation, or continuing an already-spawned cross-provider subagent session.
 ---
 
-Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn and message persistent `claude`, `codex`, or `agy` subagents. Do not invoke `claude`, `codex`, or `agy` directly via shell with raw permission flags—the wrapper runs a lightweight background worker per active session over each provider's native persistent protocol (`claude` stream-json, `codex app-server`, `agy acp`), applies consistent `auto` permissions across all three providers, strips nested-agent environment variables, and automatically revives stopped sessions on follow-up.
+Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn and message persistent `claude`, `codex`, or `agy` subagents. Do not invoke `claude`, `codex`, or `agy` directly via shell with raw permission flags—the wrapper runs a lightweight background worker per active session over each provider's native persistent protocol (`claude` stream-json, `codex app-server`, `agy acp`), runs each provider in its auto mode under your own provider settings, passes permission requests the provider cannot settle itself up to you, strips nested-agent environment variables, and automatically revives stopped sessions on follow-up.
 
 ## Spawn a subagent
 
@@ -29,7 +29,7 @@ Useful options on `spawn`:
 
 ## Send follow-up messages
 
-Pass the `id` (or unique `--name` alias) returned by `spawn` to continue the exact same session with full prior context in its original working directory:
+Pass the exact `id` (or `--name` alias) returned by `spawn` to continue the exact same session with full prior context in its original working directory:
 
 ```bash
 subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
@@ -37,21 +37,40 @@ subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
 
 Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent sends to the same session serialize automatically. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--timeout`, and `--json`.
 
+## Answer permission requests
+
+Each provider settles most tool calls itself (`claude` auto mode and its sandbox, `codex` sandbox and its configured approvals reviewer, `agy` auto mode). When one would normally ask the user, the turn pauses and `spawn`, `send`, `allow` or `deny` exits with code 3 and prints the request:
+
+```text
+[subagent id=claude-1a2b3c provider=claude status=needs-permission]
+claude asks permission to: Bash: touch notes.txt
+reason: rule from localSettings
+The turn is paused until you answer. Decide as you would for your own tool call:
+  allow: subagent allow claude-1a2b3c 'Bash: touch notes.txt'
+  deny:  subagent deny claude-1a2b3c [--message 'why']
+```
+
+- Judge the request exactly as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
+- To approve, run the printed `allow` command as its own command. It repeats the request word for word (the worker refuses an `allow` whose text does not match), so whatever reviews your commands sees what you are approving. `subagent allow` is deliberately not on any allowlist.
+- `deny` is always safe; `--message` tells the subagent why.
+- Both wait for the rest of the turn and print its result, or the next request. While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied once the idle timeout passes.
+
 ## Inspect, stop, attach, and clean up sessions
 
 ```bash
 subagent list             # Sessions for the current working directory (shows warm/busy/stopped)
 subagent list --all       # Sessions across all directories
 subagent show <id>        # Print saved metadata, worker status, and native session_id
-subagent stop <id>        # Stop a warm or busy worker while keeping session history resumable
+subagent stop <id>...     # Stop workers (and the sessions they spawned), keeping history resumable
 subagent stop --all       # Stop all running background workers
 subagent attach <id>      # Take over a session interactively in its native CLI
-subagent rm <id>          # Stop the worker and forget the session record
+subagent rm <id>...       # Stop workers and forget the sessions (and the sessions they spawned)
 ```
 
 ## Sandbox and invocation hygiene
 
 - `subagent` launches another provider CLI that needs outbound API access, its own credential/session files, and its own sandbox. Run `subagent ...` as its own standalone command (do not chain unrelated shell commands with `&&`, `;`, or `$(...)`) so allowlist prefix rules match cleanly.
 - If your shell tool runs inside a sandbox with no network access, invoke `subagent` with sandbox bypass/escalation enabled (`BypassSandbox: true` in `agy`, escalated command execution in `codex`; `claude` excludes `subagent` from its sandbox when configured).
-- Each provider enforces its own auto-mode policy (`claude` uses `--permission-mode auto` with your user settings/sandbox; `codex` uses `workspace-write` + `auto_review`; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass.
+- Each provider enforces its own policy under your settings (`claude` uses `--permission-mode auto` with your user settings/sandbox; `codex` uses `workspace-write` + `on-request` with the approvals reviewer from your `config.toml`; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass.
+- Sessions spawned from inside a subagent record it as their parent; stopping or removing the parent (or its worker idling out) stops them too.
 - Avoid spawning your own provider unless specifically requested; prefer native subagents for same-provider delegation and `subagent` for cross-provider delegation.

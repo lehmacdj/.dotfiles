@@ -4,7 +4,13 @@
   "model": "Gemini 4 Neon (High)",
   "permissions": {
     "allow": [
-      "command(subagent)"
+      "command(subagent spawn)",
+      "command(subagent send)",
+      "command(subagent list)",
+      "command(subagent show)",
+      "command(subagent stop)",
+      "command(subagent rm)",
+      "command(subagent deny)"
     ]
   },
   "statusLine": {

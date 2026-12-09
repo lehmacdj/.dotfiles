@@ -1,13 +1,20 @@
+# `subagent allow` is left out on purpose: approving a subagent's permission
+# request must go through the same review as running the command yourself.
 prefix_rule(
-    pattern = ["subagent"],
+    pattern = [
+        "subagent",
+        ["spawn", "send", "list", "show", "stop", "rm", "deny"],
+    ],
     decision = "allow",
     justification = "Allow delegating via the subagent wrapper outside the Codex sandbox",
     match = [
         "subagent spawn claude 'Review auth.py'",
         "subagent send claude-a1b2c3 'Add a test'",
         "subagent list",
+        "subagent deny claude-a1b2c3",
     ],
     not_match = [
         "claude -p 'direct call'",
+        "subagent allow claude-a1b2c3 'Bash: rm -rf build'",
     ],
 )

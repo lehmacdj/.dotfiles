@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -27,6 +29,13 @@ WORKER_START_TIMEOUT = 15.0
 CLIENT_READ_TIMEOUT = 5.0
 CHILD_STOP_GRACE = 3.0
 WORKER_STOP_GRACE = 6.0
+# Exit code of spawn/send/allow/deny when the turn paused on a permission
+# request that the caller must answer with `subagent allow` or `subagent deny`.
+EXIT_NEEDS_PERMISSION = 3
+# Workers export their own session id to provider children under this name so
+# that sessions spawned from inside a subagent record it as their parent.
+PARENT_ENV = "SUBAGENT_PARENT"
+SUMMARY_LIMIT = 400
 
 STRIPPED_ENV_KEYS = {
     "CLAUDECODE",
@@ -68,6 +77,7 @@ class SessionRecord:
     summary: str
     created_at: str
     updated_at: str
+    parent: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionRecord":
@@ -111,6 +121,7 @@ def base_state_dir() -> Path:
             resolved / "s",
             resolved / "logs",
             resolved / "locks",
+            resolved / "pending",
         ):
             sub.mkdir(parents=True, exist_ok=True)
             try:
@@ -151,6 +162,19 @@ def send_lock_path(session_key: str) -> Path:
 
 def sid_hint_path(session_key: str) -> Path:
     return base_state_dir() / "locks" / f"{session_key}.sid"
+
+
+def pending_path(session_key: str) -> Path:
+    """Permission request a paused worker is waiting on (exists only then)."""
+    return base_state_dir() / "pending" / f"{session_key}.json"
+
+
+def read_pending(session_key: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(pending_path(session_key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def write_sid_hint(session_key: str, native_sid: str) -> None:
@@ -222,16 +246,6 @@ def resolve_session(ref: str) -> SessionRecord:
             f"matches: {ids}",
         )
 
-    by_prefix = [rec for rec in records if rec.id.startswith(ref)]
-    if len(by_prefix) == 1:
-        return by_prefix[0]
-    if len(by_prefix) > 1:
-        ids = ", ".join(r.id for r in by_prefix)
-        raise SubagentError(
-            f"ambiguous session id prefix {ref!r}",
-            f"matches: {ids}",
-        )
-
     raise SubagentError(
         f"no subagent session found matching {ref!r}",
         "run 'subagent list --all' to see saved sessions",
@@ -244,6 +258,27 @@ def generate_id(provider: str) -> str:
         if not session_path(candidate).exists():
             return candidate
     return f"{provider}-{secrets.token_hex(6)}"
+
+
+def descendants(session_key: str) -> list[SessionRecord]:
+    """Sessions spawned (transitively) from inside the given session."""
+    records = load_all_sessions()
+    found: list[SessionRecord] = []
+    frontier = {session_key}
+    while frontier:
+        children = [r for r in records if r.parent in frontier]
+        found.extend(children)
+        frontier = {r.id for r in children}
+    return found
+
+
+def compact(text: str, limit: int = SUMMARY_LIMIT) -> str:
+    """Fit text on one line, keeping line breaks visible, and cap the length."""
+    lines = [" ".join(line.split()) for line in str(text).splitlines()]
+    flat = " ⏎ ".join(line for line in lines if line)
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
 
 
 def clean_child_env() -> dict[str, str]:
@@ -399,6 +434,10 @@ def worker_pids(session_key: str) -> tuple[str, int | None, int | None]:
             child_pid = int(lines[1])
         except ValueError:
             child_pid = None
+    # A paused turn waits for an answer whoever holds send.lock (the answering
+    # client holds it while it checks).
+    if pending_path(session_key).exists():
+        return "needs-permission", worker_pid, child_pid
     send_held, _ = _is_lock_held(send_lock_path(session_key))
     return ("busy" if send_held else "warm"), worker_pid, child_pid
 
@@ -449,6 +488,42 @@ class BaseDriver:
         self._on_child_pid = on_child_pid
         self.proc: subprocess.Popen[str] | None = None
         self._stderr_fh: Any = None
+        # Set by the worker: blocks until the caller answers the request.
+        self.ask_permission: (
+            Callable[[dict[str, Any]], dict[str, Any]] | None
+        ) = None
+
+    def _decide(
+        self,
+        tool: str,
+        summary: str,
+        reason: str | None,
+        details: Any,
+        notices: list[str],
+    ) -> tuple[bool, str | None]:
+        """Pass a permission request up to the caller; return (allow, message).
+
+        Without a caller to ask (no worker hook) the request is denied, which is
+        what a headless run would do anyway.
+        """
+        request = {
+            "provider": self.provider,
+            "tool": tool,
+            "summary": compact(summary),
+            "reason": compact(reason) if reason else None,
+            "details": details,
+        }
+        if self.ask_permission is None:
+            answer: dict[str, Any] = {"allow": False, "message": None}
+        else:
+            answer = self.ask_permission(request)
+        allow = bool(answer.get("allow"))
+        verdict = "allowed" if allow else "denied"
+        if answer.get("timed_out"):
+            verdict = "denied (no answer in time)"
+        notices.append(f"{self.provider} permission {verdict}: {request['summary']}")
+        message = answer.get("message")
+        return allow, str(message) if message else None
 
     def _record_session_id(self, sid: str) -> None:
         self.native_session_id = sid
@@ -588,8 +663,12 @@ class ClaudeDriver(BaseDriver):
             "stream-json",
             "--permission-mode",
             "auto",
+            # Prompts arrive as can_use_tool control requests on stdout and are
+            # passed up to whoever called subagent.
             "--permission-prompts",
-            "none",
+            "host",
+            "--permission-prompt-tool",
+            "stdio",
         ]
         if self.model:
             cmd.extend(["--model", self.model])
@@ -615,11 +694,15 @@ class ClaudeDriver(BaseDriver):
         self.proc.stdin.write(json.dumps(msg) + "\n")
         self.proc.stdin.flush()
 
+        notices: list[str] = []
         while True:
             obj = self._read_json_line()
             sid = obj.get("session_id")
             if sid and not self.native_session_id:
                 self._record_session_id(str(sid))
+            if obj.get("type") == "control_request":
+                self._answer_control_request(obj, notices)
+                continue
             if obj.get("type") != "result":
                 continue
 
@@ -630,7 +713,6 @@ class ClaudeDriver(BaseDriver):
             is_error = bool(obj.get("is_error"))
             subtype = obj.get("subtype")
 
-            notices: list[str] = []
             denials = obj.get("permission_denials") or []
             if denials:
                 names = sorted(
@@ -666,6 +748,85 @@ class ClaudeDriver(BaseDriver):
             )
 
 
+    def _send_control_response(self, response: dict[str, Any]) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        msg = {"type": "control_response", "response": response}
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def _answer_control_request(
+        self, obj: dict[str, Any], notices: list[str]
+    ) -> None:
+        request_id = obj.get("request_id")
+        req = obj.get("request") or {}
+        if req.get("subtype") != "can_use_tool":
+            self._send_control_response(
+                {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": (
+                        "unsupported in headless subagent: "
+                        f"{req.get('subtype')}"
+                    ),
+                }
+            )
+            return
+
+        tool = str(req.get("tool_name") or "unknown")
+        tool_input = req.get("input") or {}
+        summary = f"{tool}: {describe_tool_input(tool_input)}"
+        reason = req.get("decision_reason")
+        if not reason and req.get("decision_reason_type"):
+            reason = str(req["decision_reason_type"])
+            if req.get("decision_reason_rule_source"):
+                reason += f" from {req['decision_reason_rule_source']}"
+        if req.get("blocked_path"):
+            reason = f"{reason or 'blocked path'}: {req['blocked_path']}"
+        allow, message = self._decide(tool, summary, reason, req, notices)
+        if allow:
+            decision: dict[str, Any] = {
+                "behavior": "allow",
+                "updatedInput": tool_input,
+            }
+        else:
+            decision = {
+                "behavior": "deny",
+                "message": message or "Denied by the agent that spawned you.",
+            }
+        self._send_control_response(
+            {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": decision,
+            }
+        )
+
+
+def describe_tool_input(tool_input: Any) -> str:
+    """The parts of a tool call a reviewer needs to judge it."""
+    if not isinstance(tool_input, dict):
+        return str(tool_input)
+    # Keys differ by provider (claude: command/file_path, agy: CommandLine).
+    by_key = {str(k).lower(): v for k, v in tool_input.items()}
+    unsandboxed = by_key.get("dangerouslydisablesandbox") or by_key.get(
+        "bypasssandbox"
+    )
+    suffix = " (unsandboxed)" if unsandboxed else ""
+    for key in (
+        "command",
+        "commandline",
+        "file_path",
+        "notebook_path",
+        "targetfile",
+        "absolutepath",
+        "url",
+        "path",
+    ):
+        if by_key.get(key):
+            return str(by_key[key]) + suffix
+    return json.dumps(tool_input, sort_keys=True) + suffix
+
+
 class AgyAcpDriver(JsonRpcDriver):
     provider = "agy"
 
@@ -692,22 +853,37 @@ class AgyAcpDriver(JsonRpcDriver):
         self._applied_model: str | None = None
         self._applied_effort: str | None = None
 
-    def _reject_permission(
+    def _answer_permission(
         self, obj: dict[str, Any], notices: list[str]
     ) -> None:
         params = obj.get("params") or {}
         tc = params.get("toolCall") or {}
-        tool_name = tc.get("name") or tc.get("title") or obj.get("method")
-        notices.append(f"agy denied permission request: {tool_name}")
+        tool = str(tc.get("kind") or tc.get("name") or "tool")
+        title = str(tc.get("title") or tc.get("name") or obj.get("method"))
+        summary = title
+        raw_input = tc.get("rawInput")
+        if raw_input:
+            detail = describe_tool_input(raw_input)
+            summary = detail if title in detail else f"{title}: {detail}"
+        paths = [
+            str(loc.get("path"))
+            for loc in tc.get("locations") or []
+            if isinstance(loc, dict) and loc.get("path")
+        ]
+        missing = [path for path in paths if path not in summary]
+        if missing:
+            summary = f"{summary} [{', '.join(missing)}]"
+        allow, _ = self._decide(tool, summary, None, params, notices)
 
-        options = params.get("options") or []
+        options = [o for o in params.get("options") or [] if isinstance(o, dict)]
+        # Only ever answer once: an "always" option would persist a rule.
+        wanted = ("allow_once",) if allow else ("reject_once", "reject_always")
         chosen_id: str | None = None
-        for preferred in ("reject_once", "reject_always"):
+        for kind in wanted:
             for opt in options:
-                if isinstance(opt, dict) and opt.get("kind") == preferred:
-                    if opt.get("optionId"):
-                        chosen_id = str(opt["optionId"])
-                        break
+                if opt.get("kind") == kind and opt.get("optionId"):
+                    chosen_id = str(opt["optionId"])
+                    break
             if chosen_id:
                 break
 
@@ -717,6 +893,8 @@ class AgyAcpDriver(JsonRpcDriver):
                 "optionId": chosen_id,
             }
         else:
+            if allow:
+                notices.append("agy offered no allow-once option; cancelled")
             outcome = {"outcome": "cancelled"}
         self._send_json(
             {"jsonrpc": "2.0", "id": obj["id"], "result": {"outcome": outcome}}
@@ -737,7 +915,7 @@ class AgyAcpDriver(JsonRpcDriver):
                 return obj, updates, notices
             if "method" in obj and "id" in obj:
                 if obj.get("method") == "session/request_permission":
-                    self._reject_permission(obj, notices)
+                    self._answer_permission(obj, notices)
                 else:
                     self._send_json(
                         {
@@ -911,24 +1089,59 @@ class CodexAppServerDriver(JsonRpcDriver):
             on_child_pid,
         )
         self._thread_loaded = False
+        # Items started this turn, so approvals can name the files involved.
+        self._items: dict[str, dict[str, Any]] = {}
+
+    def _describe_approval(
+        self, method: str, params: dict[str, Any]
+    ) -> tuple[str, str]:
+        """Return (tool, summary) for an approval request."""
+        item = self._items.get(str(params.get("itemId") or "")) or {}
+        if method in ("item/commandExecution/requestApproval", "execCommandApproval"):
+            command = params.get("command") or item.get("command") or "?"
+            if isinstance(command, list):
+                command = shlex.join(str(part) for part in command)
+            summary = f"run command: {command}"
+            cwd = params.get("cwd") or item.get("cwd")
+            if cwd and cwd != self.cwd:
+                summary += f" (in {cwd})"
+            return "command", summary
+
+        changes: Any = params.get("fileChanges") or item.get("changes") or []
+        if isinstance(changes, dict):
+            paths = list(changes)
+        else:
+            paths = [
+                str(c.get("path"))
+                for c in changes
+                if isinstance(c, dict) and c.get("path")
+            ]
+        summary = "change files: " + (", ".join(paths) or "?")
+        if params.get("grantRoot"):
+            summary += f" (and grant write access to {params['grantRoot']})"
+        return "file_change", summary
 
     def _handle_server_request(
         self, obj: dict[str, Any], notices: list[str]
     ) -> None:
         method = str(obj.get("method") or "")
         req_id = obj["id"]
-        if method in (
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-        ):
-            notices.append(f"codex denied approval request: {method}")
-            self._send_json(
-                {"jsonrpc": "2.0", "id": req_id, "result": {"decision": "decline"}}
+        params = obj.get("params") or {}
+        approval_methods = {
+            # method: (allow decision, deny decision)
+            "item/commandExecution/requestApproval": ("accept", "decline"),
+            "item/fileChange/requestApproval": ("accept", "decline"),
+            "execCommandApproval": ("approved", "denied"),
+            "applyPatchApproval": ("approved", "denied"),
+        }
+        if method in approval_methods:
+            tool, summary = self._describe_approval(method, params)
+            allow, _ = self._decide(
+                tool, summary, params.get("reason"), params, notices
             )
-        elif method in ("execCommandApproval", "applyPatchApproval"):
-            notices.append(f"codex denied approval request: {method}")
+            decision = approval_methods[method][0 if allow else 1]
             self._send_json(
-                {"jsonrpc": "2.0", "id": req_id, "result": {"decision": "denied"}}
+                {"jsonrpc": "2.0", "id": req_id, "result": {"decision": decision}}
             )
         elif method == "mcpServer/elicitation/request":
             notices.append(f"codex declined elicitation: {method}")
@@ -984,7 +1197,6 @@ class CodexAppServerDriver(JsonRpcDriver):
             "cwd": self.cwd,
             "sandbox": "workspace-write",
             "approvalPolicy": "on-request",
-            "approvalsReviewer": "auto_review",
         }
         if model:
             params["model"] = model
@@ -1022,7 +1234,6 @@ class CodexAppServerDriver(JsonRpcDriver):
                 "writableRoots": [self.cwd],
             },
             "approvalPolicy": "on-request",
-            "approvalsReviewer": "auto_review",
         }
         if model:
             turn_params["model"] = model
@@ -1043,6 +1254,7 @@ class CodexAppServerDriver(JsonRpcDriver):
         messages: list[str] = []
         errors: list[str] = []
         turn_id: str | None = None
+        self._items = {}
 
         while True:
             obj = self._read_json_line()
@@ -1073,7 +1285,11 @@ class CodexAppServerDriver(JsonRpcDriver):
 
             method = obj.get("method")
             params = obj.get("params") or {}
-            if method == "item/completed":
+            if method == "item/started":
+                item = params.get("item") or {}
+                if item.get("id"):
+                    self._items[str(item["id"])] = item
+            elif method == "item/completed":
                 item = params.get("item") or {}
                 if item.get("type") == "agentMessage" and item.get("text"):
                     messages.append(str(item["text"]))
@@ -1220,6 +1436,7 @@ def run_worker_main(args: argparse.Namespace) -> int:
 
     # Clear any stale PID from a previous worker before binding the socket.
     os.ftruncate(lock_fd, 0)
+    pending_path(args.id).unlink(missing_ok=True)
 
     def publish_pids(child_pid: int | None) -> None:
         body = f"{os.getpid()}\n"
@@ -1231,9 +1448,15 @@ def run_worker_main(args: argparse.Namespace) -> int:
         except OSError:
             pass
 
+    # Subagents spawned by the provider record this session as their parent.
+    os.environ[PARENT_ENV] = args.id
+
     sock_file = socket_path(args.id)
     bound_ino: int | None = None
     srv: socket.socket | None = None
+    # The connection waiting for the current turn's outcome, if any.
+    client: socket.socket | None = None
+    request_count = 0
     driver = make_driver(
         provider=args.provider,
         cwd=args.cwd,
@@ -1244,6 +1467,110 @@ def run_worker_main(args: argparse.Namespace) -> int:
         on_session_id=lambda sid: write_sid_hint(args.id, sid),
         on_child_pid=publish_pids,
     )
+    idle_timeout = float(args.idle_timeout)
+
+    def reply(obj: dict[str, Any]) -> None:
+        nonlocal client
+        if client is not None:
+            safe_send_json_line(client, obj)
+            client.close()
+            client = None
+
+    def socket_replaced() -> bool:
+        try:
+            return sock_file.stat().st_ino != bound_ino
+        except OSError:
+            return True
+
+    def accept_request() -> tuple[socket.socket, dict[str, Any]] | None:
+        assert srv is not None
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            raise SystemExit(0)
+        conn.settimeout(CLIENT_READ_TIMEOUT)
+        try:
+            req = recv_json_line(conn)
+        except (OSError, ValueError):
+            req = None
+        if not req:
+            conn.close()
+            return None
+        conn.settimeout(None)
+        return conn, req
+
+    def ask_permission(request: dict[str, Any]) -> dict[str, Any]:
+        """Pause the turn: hand the request to the caller, wait for an answer."""
+        nonlocal client, request_count
+        request_count += 1
+        request = {**request, "request_id": f"req-{request_count}"}
+        pending = pending_path(args.id)
+        pending.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+        reply(
+            {
+                "ok": False,
+                "status": "needs_permission",
+                "permission": request,
+                "session_id": driver.native_session_id,
+            }
+        )
+        give_up = time.monotonic() + idle_timeout
+        try:
+            while True:
+                remaining = give_up - time.monotonic()
+                if remaining <= 0:
+                    return {"allow": False, "timed_out": True}
+                ready, _, _ = select.select([srv], [], [], min(remaining, 5.0))
+                if not ready:
+                    if socket_replaced():
+                        raise SystemExit(0)
+                    continue
+                got = accept_request()
+                if got is None:
+                    continue
+                conn, req = got
+                op = req.get("op")
+                if op == "stop":
+                    safe_send_json_line(conn, {"ok": True})
+                    conn.close()
+                    raise SystemExit(0)
+                if op != "answer":
+                    safe_send_json_line(
+                        conn,
+                        turn_result(
+                            ok=False,
+                            session_id=driver.native_session_id,
+                            error=(
+                                "session is waiting for a permission decision; "
+                                f"answer it first: {request['summary']}"
+                            ),
+                            raw_error="EBUSY",
+                        ),
+                    )
+                    conn.close()
+                    continue
+                allow = bool(req.get("allow"))
+                if allow and req.get("summary") != request["summary"]:
+                    safe_send_json_line(
+                        conn,
+                        turn_result(
+                            ok=False,
+                            session_id=driver.native_session_id,
+                            error=(
+                                "the summary passed to allow does not match the "
+                                f"pending request: {request['summary']}"
+                            ),
+                            raw_error="EMISMATCH",
+                        ),
+                    )
+                    conn.close()
+                    continue
+                client = conn
+                return {"allow": allow, "message": req.get("message")}
+        finally:
+            pending.unlink(missing_ok=True)
+
+    driver.ask_permission = ask_permission
 
     def handle_term(_signum: int, _frame: Any) -> None:
         raise SystemExit(0)
@@ -1265,7 +1592,6 @@ def run_worker_main(args: argparse.Namespace) -> int:
         # Publish PID only after the socket is bound and listening.
         publish_pids(None)
 
-        idle_timeout = float(args.idle_timeout)
         last_active = time.monotonic()
 
         while True:
@@ -1285,69 +1611,79 @@ def run_worker_main(args: argparse.Namespace) -> int:
                         last_active = time.monotonic()
                         continue
                     break
-                try:
-                    if sock_file.stat().st_ino != bound_ino:
-                        break
-                except OSError:
+                if socket_replaced():
                     break
                 if driver.proc is not None and not driver.is_alive():
                     break
                 continue
 
-            try:
-                conn, _ = srv.accept()
-            except OSError:
+            got = accept_request()
+            if got is None:
+                continue
+            conn, req = got
+
+            op = req.get("op")
+            if op == "stop":
+                safe_send_json_line(conn, {"ok": True})
+                conn.close()
                 break
 
-            with conn:
-                conn.settimeout(CLIENT_READ_TIMEOUT)
-                try:
-                    req = recv_json_line(conn)
-                except (OSError, ValueError):
-                    continue
-                if not req:
-                    continue
-                conn.settimeout(None)
+            if op != "turn":
+                safe_send_json_line(
+                    conn,
+                    turn_result(
+                        ok=False,
+                        session_id=driver.native_session_id,
+                        error="no permission request is pending",
+                        raw_error="ENOENT",
+                    ),
+                )
+                conn.close()
+                continue
 
-                op = req.get("op")
-                if op == "stop":
-                    safe_send_json_line(conn, {"ok": True})
-                    break
+            client = conn
+            last_active = time.monotonic()
+            try:
+                res = driver.run_turn(
+                    prompt=str(req["prompt"]),
+                    model=req.get("model"),
+                    effort=req.get("effort"),
+                )
+            except SubagentError as exc:
+                res = turn_result(
+                    ok=False,
+                    session_id=driver.native_session_id,
+                    error=exc.message,
+                    raw_error=exc.detail,
+                )
+                driver.close()
+            except Exception as exc:
+                res = turn_result(
+                    ok=False,
+                    session_id=driver.native_session_id,
+                    error=f"{args.provider} worker error: {exc}",
+                    raw_error=type(exc).__name__,
+                )
+                driver.close()
 
-                if op == "turn":
-                    last_active = time.monotonic()
-                    try:
-                        res = driver.run_turn(
-                            prompt=str(req["prompt"]),
-                            model=req.get("model"),
-                            effort=req.get("effort"),
-                        )
-                    except SubagentError as exc:
-                        res = turn_result(
-                            ok=False,
-                            session_id=driver.native_session_id,
-                            error=exc.message,
-                            raw_error=exc.detail,
-                        )
-                        driver.close()
-                    except Exception as exc:
-                        res = turn_result(
-                            ok=False,
-                            session_id=driver.native_session_id,
-                            error=f"{args.provider} worker error: {exc}",
-                            raw_error=type(exc).__name__,
-                        )
-                        driver.close()
-
-                    last_active = time.monotonic()
-                    safe_send_json_line(conn, res)
+            last_active = time.monotonic()
+            reply(res)
     except SystemExit:
         pass
     finally:
+        if client is not None:
+            client.close()
         driver.close()
         if srv is not None:
             srv.close()
         unlink_if_same_inode(sock_file, bound_ino)
+        pending_path(args.id).unlink(missing_ok=True)
+        # Children are only reachable through this session; stop them too.
+        for child in descendants(args.id):
+            try:
+                stop_worker(child.id)
+            except OSError:
+                pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
@@ -1503,6 +1839,21 @@ def run_turn_on_worker(
     effort: str | None,
     timeout: float | None,
 ) -> dict[str, Any]:
+    return request_worker(
+        session_key,
+        worker_pid,
+        {"op": "turn", "prompt": prompt, "model": model, "effort": effort},
+        timeout,
+    )
+
+
+def request_worker(
+    session_key: str,
+    worker_pid: int | None,
+    payload: dict[str, Any],
+    timeout: float | None,
+) -> dict[str, Any]:
+    """Send one request and wait for the turn's outcome (or its next pause)."""
     sock_file = socket_path(session_key)
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     if timeout is not None:
@@ -1527,15 +1878,7 @@ def run_turn_on_worker(
     signal.signal(signal.SIGINT, handle_cancel)
     signal.signal(signal.SIGTERM, handle_cancel)
     try:
-        send_json_line(
-            conn,
-            {
-                "op": "turn",
-                "prompt": prompt,
-                "model": model,
-                "effort": effort,
-            },
-        )
+        send_json_line(conn, payload)
         resp = recv_json_line(conn)
         if resp is None:
             raise SubagentError(
@@ -1577,6 +1920,8 @@ def emit_turn_output(
         print(f"notice: {notice}", file=sys.stderr)
 
     ok = bool(result.get("ok"))
+    permission = result.get("permission")
+    needs_permission = result.get("status") == "needs_permission"
     if as_json:
         payload = {
             "id": record.id if record else None,
@@ -1585,14 +1930,38 @@ def emit_turn_output(
             "cwd": cwd,
             "turn": record.turns if record else 0,
             "ok": ok,
+            "status": result.get("status") or ("completed" if ok else "failed"),
             "response": result.get("response", ""),
             "error": result.get("error"),
             "raw_error": result.get("raw_error"),
+            "permission": permission,
             "notices": notices,
             "duration_seconds": result.get("duration_seconds", 0.0),
         }
+        if needs_permission and record is not None:
+            payload["allow_command"] = allow_command(record.id, permission)
+            payload["deny_command"] = f"subagent deny {record.id}"
         print(json.dumps(payload, indent=2))
+        if needs_permission:
+            return EXIT_NEEDS_PERMISSION
         return 0 if ok else 1
+
+    if needs_permission:
+        assert record is not None and isinstance(permission, dict)
+        print(
+            f"[subagent id={record.id} provider={record.provider} "
+            "status=needs-permission]"
+        )
+        print(f"{record.provider} asks permission to: {permission['summary']}")
+        if permission.get("reason"):
+            print(f"reason: {permission['reason']}")
+        print(
+            "The turn is paused until you answer. Decide as you would for your "
+            "own tool call:"
+        )
+        print(f"  allow: {allow_command(record.id, permission)}")
+        print(f"  deny:  subagent deny {record.id} [--message 'why']")
+        return EXIT_NEEDS_PERMISSION
 
     if not ok:
         err = result.get("error") or f"{provider} subagent failed"
@@ -1613,6 +1982,23 @@ def emit_turn_output(
     else:
         sys.stdout.write(body)
     return 0
+
+
+def allow_command(session_key: str, permission: Any) -> str:
+    summary = permission.get("summary", "") if isinstance(permission, dict) else ""
+    return f"subagent allow {session_key} {shlex.quote(summary)}"
+
+
+def update_record_after_turn(
+    record: SessionRecord, result: dict[str, Any]
+) -> None:
+    """Persist what a finished (or paused) turn changed about the session."""
+    if result.get("session_id"):
+        record.session_id = str(result["session_id"])
+    if result.get("ok"):
+        record.turns += 1
+    record.updated_at = now_iso()
+    save_session(record)
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
@@ -1671,6 +2057,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                         summary=summarize_prompt(prompt),
                         created_at=stamp,
                         updated_at=stamp,
+                        parent=os.environ.get(PARENT_ENV) or None,
                     )
                 )
                 raise SubagentError(
@@ -1683,7 +2070,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             raise
 
         record: SessionRecord | None = None
-        if result.get("ok"):
+        paused = result.get("status") == "needs_permission"
+        if result.get("ok") or paused:
             native_sid = result.get("session_id") or read_sid_hint(session_key)
             if not native_sid:
                 stop_worker(session_key, holding_send_lock=True)
@@ -1700,10 +2088,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 model=args.model,
                 effort=args.effort,
                 name=args.name,
-                turns=1,
+                turns=1 if result.get("ok") else 0,
                 summary=summarize_prompt(prompt),
                 created_at=stamp,
                 updated_at=stamp,
+                parent=os.environ.get(PARENT_ENV) or None,
             )
             save_session(record)
         else:
@@ -1787,14 +2176,43 @@ def cmd_send(args: argparse.Namespace) -> int:
                 timeout=args.timeout,
             )
 
-        if result.get("ok"):
-            if result.get("session_id"):
-                record.session_id = str(result["session_id"])
+        if result.get("ok") or result.get("status") == "needs_permission":
             record.model = model
             record.effort = effort
-            record.turns += 1
-            record.updated_at = now_iso()
-            save_session(record)
+            update_record_after_turn(record, result)
+
+    return emit_turn_output(
+        record=record,
+        provider=record.provider,
+        cwd=record.cwd,
+        result=result,
+        as_json=args.json,
+    )
+
+
+def cmd_answer(args: argparse.Namespace) -> int:
+    allow = args.command == "allow"
+    record = resolve_session(args.id)
+    with session_send_lock(record.id):
+        status, worker_pid = worker_state(record.id)
+        if status != "needs-permission":
+            raise SubagentError(
+                f"{record.id} has no pending permission request",
+                f"worker status: {status}",
+            )
+        payload: dict[str, Any] = {"op": "answer", "allow": allow}
+        if allow:
+            payload["summary"] = args.summary
+        else:
+            payload["message"] = args.message
+        try:
+            result = request_worker(record.id, worker_pid, payload, args.timeout)
+        except ConnectFailed as exc:
+            raise SubagentError(
+                f"could not connect to {record.provider} worker", "ECONNREFUSED"
+            ) from exc
+        if result.get("raw_error") not in ("EMISMATCH", "ENOENT"):
+            update_record_after_turn(record, result)
 
     return emit_turn_output(
         record=record,
@@ -1827,11 +2245,16 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("No saved subagent sessions.")
         return 0
 
-    for rec, item in enriched:
-        label = f" ({rec.name})" if rec.name else ""
+    labels = [
+        rec.id + (f" ({rec.name})" if rec.name else "") for rec, _ in enriched
+    ]
+    width = max(len(label) for label in labels)
+    status_width = max(len(item["status"]) for _, item in enriched)
+    for label, (rec, item) in zip(labels, enriched):
         location = f"  [{rec.cwd}]" if args.all else ""
         print(
-            f"{rec.id}{label}  {rec.provider:<6}  {item['status']:<7}  "
+            f"{label:<{width}}  {rec.provider:<6}  "
+            f"{item['status']:<{status_width}}  "
             f"turns={rec.turns}  {rec.updated_at}  {rec.summary}{location}"
         )
     return 0
@@ -1844,6 +2267,11 @@ def cmd_show(args: argparse.Namespace) -> int:
     data["status"] = status
     if pid is not None:
         data["worker_pid"] = pid
+    if status == "needs-permission":
+        pending = read_pending(record.id)
+        if pending:
+            data["pending_permission"] = pending.get("summary")
+            data["allow_command"] = allow_command(record.id, pending)
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -1855,24 +2283,33 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def with_descendants(ids: list[str]) -> list[SessionRecord]:
+    """Resolve ids, then add the sessions spawned from inside them."""
+    out: dict[str, SessionRecord] = {}
+    for ref in ids:
+        record = resolve_session(ref)
+        for rec in [record, *descendants(record.id)]:
+            out.setdefault(rec.id, rec)
+    return list(out.values())
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     if args.all:
-        stopped = 0
-        for rec in load_all_sessions():
-            if stop_worker(rec.id):
-                print(f"Stopped {rec.id}")
-                stopped += 1
-        if stopped == 0:
-            print("No running subagent workers.")
-        return 0
-
-    if not args.id:
-        raise SubagentError("provide a session ID or --all")
-    record = resolve_session(args.id)
-    if stop_worker(record.id):
-        print(f"Stopped {record.id}")
+        targets = load_all_sessions()
+    elif args.ids:
+        targets = with_descendants(args.ids)
     else:
-        print(f"{record.id} is already stopped.")
+        raise SubagentError("provide session IDs or --all")
+
+    stopped = 0
+    for rec in targets:
+        if stop_worker(rec.id):
+            print(f"Stopped {rec.id}")
+            stopped += 1
+        elif not args.all:
+            print(f"{rec.id} is already stopped.")
+    if args.all and stopped == 0:
+        print("No running subagent workers.")
     return 0
 
 
@@ -1904,15 +2341,16 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
-    record = resolve_session(args.id)
-    stop_worker(record.id)
-    session_path(record.id).unlink(missing_ok=True)
-    log_path(record.id).unlink(missing_ok=True)
-    sid_hint_path(record.id).unlink(missing_ok=True)
-    if worker_state(record.id)[0] == "stopped":
-        worker_lock_path(record.id).unlink(missing_ok=True)
-        send_lock_path(record.id).unlink(missing_ok=True)
-    print(f"Removed {record.id}")
+    for record in with_descendants(args.ids):
+        stop_worker(record.id)
+        session_path(record.id).unlink(missing_ok=True)
+        log_path(record.id).unlink(missing_ok=True)
+        sid_hint_path(record.id).unlink(missing_ok=True)
+        pending_path(record.id).unlink(missing_ok=True)
+        if worker_state(record.id)[0] == "stopped":
+            worker_lock_path(record.id).unlink(missing_ok=True)
+            send_lock_path(record.id).unlink(missing_ok=True)
+        print(f"Removed {record.id}")
     return 0
 
 
@@ -1920,8 +2358,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="subagent",
         description=(
-            "Spawn and message persistent claude, codex, and agy subagents "
-            "with consistent auto permissions."
+            "Spawn and message persistent claude, codex, and agy subagents. "
+            "Permission requests they cannot settle themselves pause the turn "
+            f"(exit code {EXIT_NEEDS_PERMISSION}) until answered with "
+            "'subagent allow' or 'subagent deny'."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1963,7 +2403,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send = sub.add_parser(
         "send", help="Send a follow-up message to an existing subagent"
     )
-    p_send.add_argument("id", help="Session ID, unique prefix, or name")
+    p_send.add_argument("id", help="Session ID or name")
     p_send.add_argument(
         "prompt",
         nargs="?",
@@ -1999,14 +2439,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=cmd_list)
 
     p_show = sub.add_parser("show", help="Show metadata for a saved session")
-    p_show.add_argument("id", help="Session ID, unique prefix, or name")
+    p_show.add_argument("id", help="Session ID or name")
     p_show.add_argument("--json", action="store_true", help="Emit JSON output")
     p_show.set_defaults(func=cmd_show)
 
     p_stop = sub.add_parser(
         "stop", help="Stop background worker(s) while keeping session history"
     )
-    p_stop.add_argument("id", nargs="?", help="Session ID, prefix, or name")
+    p_stop.add_argument(
+        "ids",
+        nargs="*",
+        help="Session IDs or names (sessions they spawned are stopped too)",
+    )
     p_stop.add_argument(
         "--all", action="store_true", help="Stop all running workers"
     )
@@ -2015,12 +2459,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_attach = sub.add_parser(
         "attach", help="Take over a session interactively in its native CLI"
     )
-    p_attach.add_argument("id", help="Session ID, unique prefix, or name")
+    p_attach.add_argument("id", help="Session ID or name")
     p_attach.set_defaults(func=cmd_attach)
 
     p_rm = sub.add_parser("rm", help="Stop and forget a saved subagent session")
-    p_rm.add_argument("id", help="Session ID, unique prefix, or name")
+    p_rm.add_argument(
+        "ids",
+        nargs="+",
+        help="Session IDs or names (sessions they spawned are removed too)",
+    )
     p_rm.set_defaults(func=cmd_rm)
+
+    p_allow = sub.add_parser(
+        "allow",
+        help="Approve a subagent's pending permission request",
+        description=(
+            "Approve the pending request and wait for the turn to continue. "
+            "The summary must repeat the request exactly as printed, so "
+            "whoever reviews this command sees what it approves."
+        ),
+    )
+    p_allow.add_argument("id", help="Session ID or name")
+    p_allow.add_argument("summary", help="The pending request, exactly as printed")
+    p_deny = sub.add_parser(
+        "deny", help="Deny a subagent's pending permission request"
+    )
+    p_deny.add_argument("id", help="Session ID or name")
+    p_deny.add_argument("--message", help="Reason passed to the subagent")
+    for p_answer in (p_allow, p_deny):
+        p_answer.add_argument(
+            "--timeout",
+            type=float,
+            help="Maximum seconds to wait for the turn to continue",
+        )
+        p_answer.add_argument(
+            "--json", action="store_true", help="Emit JSON output"
+        )
+        p_answer.set_defaults(func=cmd_answer)
 
     # Internal command spawned in the background per active session.
     p_worker = sub.add_parser("_worker", help=argparse.SUPPRESS)
@@ -2046,6 +2521,24 @@ def main(argv: list[str] | None = None) -> int:
     except SubagentError as exc:
         print(exc.format_text(), file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(describe_os_error(exc).format_text(), file=sys.stderr)
+        return 1
+
+
+def describe_os_error(exc: OSError) -> SubagentError:
+    code = errno.errorcode.get(exc.errno or 0, str(exc.errno))
+    where = f" {exc.filename}" if exc.filename else ""
+    if exc.errno in (errno.EPERM, errno.EACCES):
+        return SubagentError(
+            f"not allowed to access{where}. If an agent ran subagent inside its "
+            "sandbox, run subagent as its own command (not chained with ;, &&, "
+            "| or a loop) so the sandbox exemption for subagent applies",
+            f"{code}: {exc.strerror}",
+        )
+    return SubagentError(
+        f"system error{(' on' + where) if where else ''}: {exc.strerror}", code
+    )
 
 
 if __name__ == "__main__":
