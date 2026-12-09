@@ -1720,7 +1720,7 @@ def run_worker_main(args: argparse.Namespace) -> int:
                 conn.close()
                 break
 
-            if op != "turn":
+            if op not in ("turn", "turn-v2"):
                 safe_send_json_line(
                     conn,
                     turn_result(
@@ -1935,11 +1935,11 @@ def run_turn_on_worker(
     timeout: float | None,
     permission_timeout: float | None = None,
 ) -> dict[str, Any]:
-    return request_worker(
+    result = request_worker(
         session_key,
         worker_pid,
         {
-            "op": "turn",
+            "op": "turn-v2",
             "prompt": prompt,
             "model": model,
             "effort": effort,
@@ -1952,6 +1952,17 @@ def run_turn_on_worker(
         },
         timeout,
     )
+    # An older, already-running worker rejects this opcode before dispatch.
+    # Stopping it can interrupt descendants, so leave that decision visible.
+    if (
+        result.get("raw_error") == "ENOENT"
+        and result.get("error") == "no permission request is pending"
+    ):
+        raise SubagentError(
+            "worker predates the current permission checks; "
+            f"run 'subagent stop {session_key}' and repeat the send"
+        )
+    return result
 
 
 def request_worker(
