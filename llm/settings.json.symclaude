@@ -75,13 +75,21 @@
       "subagent *"
     ],
     "network": {
-      "allowLocalBinding": true
+      "allowLocalBinding": true,
+      "allowMachLookup": [
+        "com.apple.CoreSimulator.*"
+      ]
     },
     "filesystem": {
       "allowWrite": [
         "~/src/github",
         "~/.cache/uv",
-        "~/.stack"
+        "~/.stack",
+        "~/Library/Developer/Xcode/DerivedData",
+        "~/Library/Developer/CoreSimulator",
+        "~/Library/Developer/XCTestDevices",
+        "~/Library/Logs/CoreSimulator",
+        "~/Library/Caches/com.apple.dt.xcodebuild"
       ]
     }
   },
