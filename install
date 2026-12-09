@@ -275,3 +275,15 @@ python3 "$DOTFILES/llm/merge-json-config.py" \
 python3 "$DOTFILES/llm/merge-json-config.py" \
     "$DOTFILES/llm/gemini-config.json" \
     "$HOME/.gemini/config/config.json"
+
+# MCP servers shared by all agents (llm/mcp-servers.json). Claude Code (user
+# scope, in ~/.claude.json) and Antigravity read the same shape;
+# install-codex-config.py converts it for Codex. Entries can be limited to
+# some platforms with "platforms". Each target keeps its own snapshot so a
+# removed server is removed from all of them.
+mcp_state="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles"
+python3 "$DOTFILES/llm/install-mcp-servers.py" \
+    --state "$mcp_state/mcp-servers.claude.json" "$HOME/.claude.json"
+python3 "$DOTFILES/llm/install-mcp-servers.py" \
+    --state "$mcp_state/mcp-servers.agy.json" \
+    "$HOME/.gemini/config/mcp_config.json"

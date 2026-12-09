@@ -13,7 +13,12 @@ import unittest
 LLM_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LLM_DIR))
 
-from config_merge import default_state_path, sync, values_equal  # noqa: E402
+from config_merge import (  # noqa: E402
+    default_state_path,
+    load_mcp_servers,
+    sync,
+    values_equal,
+)
 
 
 class ValuesEqualTests(unittest.TestCase):
@@ -256,8 +261,83 @@ class MergeJsonScriptTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text()), {"a": 1})
 
 
+class McpServersTests(unittest.TestCase):
+    SHARED = {
+        "mcpServers": {
+            "everywhere": {"command": "a", "args": ["-x", "1", "-y", "1"]},
+            "mac": {"command": "xcrun", "platforms": ["darwin"]},
+        }
+    }
+
+    def _write_shared(self, root, data=None):
+        path = root / "mcp-servers.json"
+        path.write_text(json.dumps(self.SHARED if data is None else data))
+        return path
+
+    def test_platforms_filter_and_are_stripped(self):
+        with TemporaryDirectory() as tmp:
+            path = self._write_shared(Path(tmp))
+            self.assertEqual(
+                load_mcp_servers(path, platform="linux"),
+                {"everywhere": self.SHARED["mcpServers"]["everywhere"]},
+            )
+            self.assertEqual(
+                load_mcp_servers(path, platform="darwin")["mac"],
+                {"command": "xcrun"},
+            )
+
+    def _install(self, source, target, state):
+        subprocess.run(
+            [
+                sys.executable,
+                str(LLM_DIR / "install-mcp-servers.py"),
+                "--source",
+                str(source),
+                "--state",
+                str(state),
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_json_targets_keep_order_local_servers_and_remove_deleted(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self._write_shared(root)
+            target = root / "claude.json"
+            state = root / "state.json"
+            target.write_text(json.dumps({
+                "numStartups": 3,
+                "mcpServers": {"local": {"command": "mine"}},
+            }))
+
+            self._install(source, target, state)
+            servers = json.loads(target.read_text())["mcpServers"]
+            self.assertEqual(
+                servers["everywhere"]["args"], ["-x", "1", "-y", "1"]
+            )
+            self.assertEqual(servers["local"], {"command": "mine"})
+            self.assertEqual(
+                "mac" in servers, sys.platform == "darwin"
+            )
+
+            self._write_shared(root, {"mcpServers": {}})
+            self._install(source, target, state)
+            final = json.loads(target.read_text())
+            self.assertEqual(final["numStartups"], 3)
+            self.assertEqual(
+                final["mcpServers"], {"local": {"command": "mine"}}
+            )
+
+
 class InstallCodexScriptTests(unittest.TestCase):
-    def _run(self, source, target, state):
+    def _run(self, source, target, state, mcp_servers=None):
+        if mcp_servers is None:
+            mcp_servers = Path(source).with_name("mcp-servers.json")
+            if not mcp_servers.exists():
+                mcp_servers.write_text("{}")
         return subprocess.run(
             [
                 "uv",
@@ -267,6 +347,8 @@ class InstallCodexScriptTests(unittest.TestCase):
                 str(LLM_DIR / "install-codex-config.py"),
                 "--source",
                 str(source),
+                "--mcp-servers",
+                str(mcp_servers),
                 "--state",
                 str(state),
                 str(target),
@@ -333,6 +415,31 @@ class InstallCodexScriptTests(unittest.TestCase):
             self.assertNotIn("vim_mode_default", final)
             self.assertNotIn("status_line", final)
             self.assertNotIn("dotfiles-statusline", final)
+
+
+    def test_shared_mcp_servers_are_converted(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "codex.toml"
+            source.write_text('model = "m"\n')
+            (root / "mcp-servers.json").write_text(json.dumps({
+                "mcpServers": {
+                    "web": {
+                        "type": "http",
+                        "url": "https://example.invalid/mcp",
+                        "headers": {"A": "b"},
+                    },
+                    "elsewhere": {"command": "x", "platforms": ["none"]},
+                }
+            }))
+            target = root / "config.toml"
+            self._run(source, target, root / "state.toml")
+            text = target.read_text()
+            self.assertIn("[mcp_servers.web]", text)
+            self.assertIn('url = "https://example.invalid/mcp"', text)
+            self.assertIn("[mcp_servers.web.http_headers]", text)
+            self.assertNotIn("type", text)
+            self.assertNotIn("elsewhere", text)
 
 
 if __name__ == "__main__":

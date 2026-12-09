@@ -11,8 +11,10 @@ state, using a per-machine "last applied" snapshot to detect deletions:
 """
 
 from collections.abc import Mapping, MutableMapping
+import json
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 
 
@@ -98,6 +100,37 @@ def sync(target, previous, desired, *, merge_lists=False):
                 target[key] = remaining
         elif values_equal(t_val, p_val):
             del target[key]
+
+
+def load_json_object(path, *, missing_ok=False):
+    """Return the raw bytes and parsed object of a JSON file."""
+    path = Path(path)
+    if not path.exists():
+        if missing_ok:
+            return b"", {}
+        sys.exit(f"{path} does not exist")
+    raw = path.read_bytes()
+    data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+    if not isinstance(data, dict):
+        sys.exit(f"{path} does not contain a JSON object")
+    return raw, data
+
+
+def load_mcp_servers(path, platform=sys.platform):
+    """Return the shared MCP servers that apply to ``platform``.
+
+    Entries use the Claude Code / Antigravity "mcpServers" shape plus an
+    optional "platforms" list of sys.platform values (such as "darwin") that
+    limits where the server is installed; that key is stripped.
+    """
+    _, data = load_json_object(path)
+    servers = {}
+    for name, server in data.get("mcpServers", {}).items():
+        server = dict(server)
+        platforms = server.pop("platforms", None)
+        if platforms is None or platform in platforms:
+            servers[name] = server
+    return servers
 
 
 def default_state_path(source):

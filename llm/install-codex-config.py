@@ -8,7 +8,12 @@ import sys
 
 import tomlkit
 
-from config_merge import default_state_path, sync, write_atomic
+from config_merge import (
+    default_state_path,
+    load_mcp_servers,
+    sync,
+    write_atomic,
+)
 
 
 def _resolve_statusline_path(preferences, base_dir):
@@ -23,6 +28,37 @@ def _resolve_statusline_path(preferences, base_dir):
         args[1] = str(base_dir / args[1])
 
 
+def _codex_mcp_server(name, server):
+    """Convert a Claude/Antigravity mcpServers entry to Codex's shape."""
+    renames = {
+        "command": "command",
+        "args": "args",
+        "env": "env",
+        "url": "url",
+        "headers": "http_headers",
+    }
+    unknown = set(server) - set(renames) - {"type"}
+    if unknown:
+        sys.exit(
+            f"MCP server {name!r} uses keys Codex can't express: "
+            + ", ".join(sorted(unknown))
+        )
+    return {renames[k]: v for k, v in server.items() if k in renames}
+
+
+def _add_shared_mcp_servers(preferences, path):
+    shared = load_mcp_servers(path)
+    if not shared:
+        return
+    if "mcp_servers" not in preferences:
+        preferences["mcp_servers"] = tomlkit.table()
+    tables = preferences["mcp_servers"]
+    for name, server in shared.items():
+        if name in tables:
+            sys.exit(f"MCP server {name!r} is defined in both {path} and codex")
+        tables[name] = _codex_mcp_server(name, server)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Merge portable Codex TOML preferences into config.toml."
@@ -33,6 +69,12 @@ def main(argv=None):
         type=Path,
         default=Path(__file__).resolve().with_name("codex.toml"),
         help="Source preferences TOML",
+    )
+    parser.add_argument(
+        "--mcp-servers",
+        type=Path,
+        default=Path(__file__).resolve().with_name("mcp-servers.json"),
+        help="MCP servers shared with Claude Code and Antigravity",
     )
     parser.add_argument(
         "--state",
@@ -48,6 +90,7 @@ def main(argv=None):
 
     preferences = tomlkit.loads(source.read_text(encoding="utf-8"))
     _resolve_statusline_path(preferences, source.parent)
+    _add_shared_mcp_servers(preferences, args.mcp_servers)
     state_bytes = tomlkit.dumps(preferences).encode("utf-8")
 
     previous = (

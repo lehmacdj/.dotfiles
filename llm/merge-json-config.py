@@ -6,19 +6,12 @@ import json
 from pathlib import Path
 import sys
 
-from config_merge import default_state_path, sync, write_atomic
-
-
-def _load_json_object(path, *, missing_ok=False):
-    if not path.exists():
-        if missing_ok:
-            return b"", {}
-        sys.exit(f"{path} does not exist")
-    raw = path.read_bytes()
-    data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-    if not isinstance(data, dict):
-        sys.exit(f"{path} does not contain a JSON object")
-    return raw, data
+from config_merge import (
+    default_state_path,
+    load_json_object,
+    sync,
+    write_atomic,
+)
 
 
 def main(argv=None):
@@ -40,12 +33,12 @@ def main(argv=None):
     target = args.target
     state_path = args.state or default_state_path(source)
 
-    _, preferences = _load_json_object(source)
-    _, previous = _load_json_object(state_path, missing_ok=True)
+    _, preferences = load_json_object(source)
+    _, previous = load_json_object(state_path, missing_ok=True)
     state_bytes = (json.dumps(preferences, indent=2) + "\n").encode("utf-8")
 
     was_symlink = target.is_symlink()
-    original, config = _load_json_object(target, missing_ok=True)
+    original, config = load_json_object(target, missing_ok=True)
 
     sync(config, previous, preferences, merge_lists=True)
     updated = (json.dumps(config, indent=2) + "\n").encode("utf-8")

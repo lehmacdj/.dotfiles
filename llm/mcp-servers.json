@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "xcode": {
+      "command": "xcrun",
+      "args": [
+        "mcpbridge"
+      ],
+      "platforms": [
+        "darwin"
+      ]
+    }
+  }
+}
