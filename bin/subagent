@@ -11,6 +11,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -534,6 +535,32 @@ def worker_pids(session_key: str) -> tuple[str, int | None, int | None]:
 def worker_state(session_key: str) -> tuple[str, int | None]:
     status, pid, _ = worker_pids(session_key)
     return status, pid
+
+
+class SendTimeout(SubagentError):
+    """The send exhausted its time budget."""
+
+
+@contextmanager
+def send_timeout(seconds: float | None) -> Iterator[None]:
+    if seconds is None:
+        yield
+        return
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise SubagentError("--timeout must be a positive finite number of seconds")
+
+    def expired(_signum: int, _frame: Any) -> None:
+        raise SendTimeout(f"send timed out after {seconds:g}s", "ETIMEDOUT")
+
+    # A CLI invocation owns its timer. It covers blocking flock, adapter
+    # startup, reconnects and socket reads with one elapsed-time budget.
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @contextmanager
@@ -1869,19 +1896,23 @@ def start_worker(
         )
 
     deadline = time.monotonic() + WORKER_START_TIMEOUT
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            tail = read_log_tail(worker_log)
-            detail = f"exit={proc.returncode}"
-            if tail:
-                detail = f"{detail}: {tail}"
-            raise SubagentError(
-                f"failed to start {provider} background worker", detail
-            )
-        status, pid = worker_state(session_key)
-        if status != "stopped" and pid is not None:
-            return pid
-        time.sleep(0.05)
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = read_log_tail(worker_log)
+                detail = f"exit={proc.returncode}"
+                if tail:
+                    detail = f"{detail}: {tail}"
+                raise SubagentError(
+                    f"failed to start {provider} background worker", detail
+                )
+            status, pid = worker_state(session_key)
+            if status != "stopped" and pid is not None:
+                return pid
+            time.sleep(0.05)
+    except SendTimeout:
+        terminate_process_group(proc)
+        raise
 
     terminate_process_group(proc)
     tail = read_log_tail(worker_log)
@@ -1940,6 +1971,9 @@ def request_worker(
     except OSError as exc:
         conn.close()
         raise ConnectFailed(exc.errno, exc.strerror, str(sock_file)) from exc
+    except SendTimeout:
+        conn.close()
+        raise
 
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
@@ -1961,6 +1995,10 @@ def request_worker(
                 "subagent worker stopped or closed before replying", "EOF"
             )
         return resp
+    except SendTimeout as exc:
+        # Only the caller that dispatched this turn can cancel its worker.
+        kill_worker_hard(session_key, worker_pid)
+        raise SubagentError(f"{exc.message} (worker terminated)", exc.detail) from exc
     except socket.timeout as exc:
         kill_worker_hard(session_key, worker_pid)
         raise SubagentError(
@@ -2207,65 +2245,67 @@ def cmd_send(args: argparse.Namespace) -> int:
         else default_idle_timeout()
     )
 
-    with exclusive_lock(send_lock_path(initial.id)):
-        record = load_session(initial.id)
-        if record is None:
-            raise SubagentError(f"session {initial.id!r} was removed")
-        if not os.path.isdir(record.cwd):
-            raise SubagentError(
-                f"saved working directory no longer exists: {record.cwd}"
-            )
-
-        model = args.model if args.model is not None else record.model
-        effort = args.effort if args.effort is not None else record.effort
-
-        def revive_worker() -> int:
-            if not record.session_id:
-                raise SubagentError("worker stopped before creating a native session")
-            resolve_acp_command(record.provider)
-            return start_worker(
-                session_key=record.id,
-                provider=record.provider,
-                cwd=record.cwd,
-                model=model,
-                effort=effort,
-                native_session_id=record.session_id,
-                idle_timeout=idle_timeout,
-            )
-
-        status, worker_pid = worker_state(record.id)
-        was_warm = status != "stopped"
-        if not was_warm:
-            worker_pid = revive_worker()
-
-        try:
-            result = run_turn_on_worker(
-                session_key=record.id,
-                worker_pid=worker_pid,
-                prompt=prompt,
-                model=model,
-                effort=effort,
-                timeout=args.timeout,
-                permission_timeout=args.permission_timeout,
-            )
-        except ConnectFailed:
-            # Worker exited before we connected; prompt was never sent, safe to revive.
-            if not was_warm:
+    with ExitStack() as locks:
+        with send_timeout(args.timeout):
+            locks.enter_context(exclusive_lock(send_lock_path(initial.id)))
+            record = load_session(initial.id)
+            if record is None:
+                raise SubagentError(f"session {initial.id!r} was removed")
+            if not os.path.isdir(record.cwd):
                 raise SubagentError(
-                    f"could not connect to {record.provider} worker",
-                    "ECONNREFUSED",
+                    f"saved working directory no longer exists: {record.cwd}"
                 )
-            stop_worker(record.id, holding_send_lock=True)
-            worker_pid = revive_worker()
-            result = run_turn_on_worker(
-                session_key=record.id,
-                worker_pid=worker_pid,
-                prompt=prompt,
-                model=model,
-                effort=effort,
-                timeout=args.timeout,
-                permission_timeout=args.permission_timeout,
-            )
+
+            model = args.model if args.model is not None else record.model
+            effort = args.effort if args.effort is not None else record.effort
+
+            def revive_worker() -> int:
+                if not record.session_id:
+                    raise SubagentError("worker stopped before creating a native session")
+                resolve_acp_command(record.provider)
+                return start_worker(
+                    session_key=record.id,
+                    provider=record.provider,
+                    cwd=record.cwd,
+                    model=model,
+                    effort=effort,
+                    native_session_id=record.session_id,
+                    idle_timeout=idle_timeout,
+                )
+
+            status, worker_pid = worker_state(record.id)
+            was_warm = status != "stopped"
+            if not was_warm:
+                worker_pid = revive_worker()
+
+            try:
+                result = run_turn_on_worker(
+                    session_key=record.id,
+                    worker_pid=worker_pid,
+                    prompt=prompt,
+                    model=model,
+                    effort=effort,
+                    timeout=None,
+                    permission_timeout=args.permission_timeout,
+                )
+            except ConnectFailed:
+                # Worker exited before we connected; prompt was never sent, safe to revive.
+                if not was_warm:
+                    raise SubagentError(
+                        f"could not connect to {record.provider} worker",
+                        "ECONNREFUSED",
+                    )
+                stop_worker(record.id, holding_send_lock=True)
+                worker_pid = revive_worker()
+                result = run_turn_on_worker(
+                    session_key=record.id,
+                    worker_pid=worker_pid,
+                    prompt=prompt,
+                    model=model,
+                    effort=effort,
+                    timeout=None,
+                    permission_timeout=args.permission_timeout,
+                )
 
         if keep_turn(result):
             record.model = model

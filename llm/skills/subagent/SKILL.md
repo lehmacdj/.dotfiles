@@ -37,7 +37,7 @@ Pass the exact `id` (or `--name` alias) returned by `spawn` to continue the exac
 subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
 ```
 
-Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent sends to the same session serialize automatically. A queued send starts its `--timeout` after acquiring the session lock and starting any needed worker. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--timeout`, and `--json`.
+Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent sends to the same session serialize automatically. `send --timeout` uses one time budget for the queue, worker startup and the reply. If it expires in the queue, the active turn continues and the queued prompt is discarded. If it expires after dispatch, the worker is terminated. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--timeout`, and `--json`.
 
 ## Answer permission requests
 
