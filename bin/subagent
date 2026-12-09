@@ -1032,6 +1032,7 @@ class AcpDriver:
         request = {
             "provider": self.provider,
             "tool": tool,
+            "cwd": self.cwd,
             "summary": compact(summary),
             "reason": compact(reason) if reason else None,
             "details": details,
@@ -1474,7 +1475,6 @@ def run_worker_main(args: argparse.Namespace) -> int:
     srv: socket.socket | None = None
     # The connection waiting for the current turn's outcome, if any.
     client: socket.socket | None = None
-    request_count = 0
     # Set per turn by the request that started it.
     permission_timeout = DEFAULT_PERMISSION_TIMEOUT
     def record_native_session(sid: str) -> None:
@@ -1529,7 +1529,7 @@ def run_worker_main(args: argparse.Namespace) -> int:
 
     def ask_permission(request: dict[str, Any]) -> dict[str, Any]:
         """Pause the turn: hand the request to the caller, wait for an answer."""
-        nonlocal client, request_count
+        nonlocal client
         if client is None:
             # An earlier request this turn went unanswered, so the caller is
             # gone: waiting again would only keep the worker up for nothing.
@@ -1538,8 +1538,8 @@ def run_worker_main(args: argparse.Namespace) -> int:
                 "timed_out": True,
                 "message": NOBODY_ANSWERED,
             }
-        request_count += 1
-        request = {**request, "request_id": f"req-{request_count}"}
+        request = {**request, "request_id": secrets.token_hex(16)}
+        operation = approval_text(request)
         pending = pending_path(args.id)
         pending.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
         reply(
@@ -1590,17 +1590,18 @@ def run_worker_main(args: argparse.Namespace) -> int:
                     conn.close()
                     continue
                 allow = bool(req.get("allow"))
-                # allow must repeat the request verbatim; see allow_command
-                # for why. deny needs no check: refusing is always safe.
-                if allow and req.get("summary") != request["summary"]:
+                if allow and (
+                    req.get("request_id") != request["request_id"]
+                    or req.get("operation") != operation
+                ):
                     safe_send_json_line(
                         conn,
                         turn_result(
                             ok=False,
                             session_id=driver.native_session_id,
                             error=(
-                                "the summary passed to allow does not match the "
-                                f"pending request: {request['summary']}"
+                                "approval does not match the pending request; "
+                                f"run 'subagent show {args.id}' to review it"
                             ),
                             raw_error="EMISMATCH",
                         ),
@@ -2013,7 +2014,11 @@ def emit_turn_output(
             "The turn is paused until you answer. Decide as you would for your "
             "own tool call:"
         )
-        print(f"  allow: {allow_command(record.id, permission)}")
+        command = allow_command(record.id, permission)
+        if command:
+            print(f"  allow: {command}")
+        else:
+            print("  This worker predates bound approvals. Stop it and resend the task.")
         print(f"  deny:  subagent deny {record.id}")
         return EXIT_NEEDS_PERMISSION
 
@@ -2039,31 +2044,24 @@ def emit_turn_output(
     return 0 if ok else 1
 
 
-def allow_command(session_key: str, permission: Any) -> str:
-    """The command that approves a pending request: it repeats the request.
+def approval_text(request: dict[str, Any]) -> str:
+    # Include every ACP field. For example, an edit's title can omit the diff.
+    return json.dumps(
+        {"cwd": request["cwd"], "provider": request["provider"],
+         "request": request["details"]},
+        sort_keys=True, separators=(",", ":"),
+    )
 
-    Why the request's text rather than just a request id:
 
-    - Whoever reviews `subagent allow` usually sees only the command, not the
-      output that described the request. Claude Code's auto mode classifier
-      reads user messages, CLAUDE.md and tool calls, and its docs do not list
-      tool results among its inputs
-      (https://code.claude.com/docs/en/permission-modes, "How the classifier
-      evaluates actions"); a person reading a permission prompt or a
-      transcript is in the same position. With only an id it could not tell
-      what it approves. That review is the point of leaving `allow` off the
-      allowlists, so the command has to carry what it approves.
-    - The worker refuses an `allow` whose text differs from the pending
-      request, which ties the approval to the request that was reviewed. Ids
-      alone would not: they restart at req-1 with every worker, so a stale or
-      mistyped `allow` could approve a different request.
-
-    Costs: requests with quotes need ugly shell quoting (hence this helper
-    prints it ready to copy), and requests longer than SUMMARY_LIMIT are cut
-    off with "…", so their tail is not reviewed.
-    """
-    summary = permission.get("summary", "") if isinstance(permission, dict) else ""
-    return f"subagent allow {session_key} {shlex.quote(summary)}"
+def allow_command(session_key: str, permission: dict[str, Any]) -> str | None:
+    if "cwd" not in permission:
+        # Workers started before approvals were bound to the full operation.
+        return None
+    # An external reviewer may see only argv. Keep the full operation visible.
+    return shlex.join([
+        "subagent", "allow", session_key, permission["request_id"],
+        approval_text(permission),
+    ])
 
 
 def keep_turn(result: dict[str, Any]) -> bool:
@@ -2273,7 +2271,7 @@ def cmd_answer(args: argparse.Namespace) -> int:
             )
         payload: dict[str, Any] = {"op": "answer", "allow": allow}
         if allow:
-            payload["summary"] = args.summary
+            payload.update(request_id=args.request_id, operation=args.operation)
         else:
             payload["message"] = args.message
         try:
@@ -2608,12 +2606,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Approve a subagent's pending permission request",
         description=(
             "Approve the pending request and wait for the turn to continue. "
-            "The summary must repeat the request exactly as printed, so "
-            "whoever reviews this command sees what it approves."
+            "Pass the request ID and full operation exactly as printed."
         ),
     )
     p_allow.add_argument("id", help="Session ID or name")
-    p_allow.add_argument("summary", help="The pending request, exactly as printed")
+    p_allow.add_argument("request_id", help="ID of the pending request")
+    p_allow.add_argument("operation", help="Complete operation JSON as printed")
     p_deny = sub.add_parser(
         "deny", help="Deny a subagent's pending permission request"
     )

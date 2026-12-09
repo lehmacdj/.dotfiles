@@ -43,16 +43,9 @@ Follow-ups talk directly to the warm background worker over a local Unix socket 
 
 Each provider settles most tool calls itself (`claude` auto mode and its sandbox, `codex` sandbox and its configured approvals reviewer, `agy` auto mode). When one would normally ask the user, the turn pauses and `spawn`, `send`, `allow` or `deny` exits with code 3 and prints the request:
 
-```text
-[subagent id=claude-1a2b3c provider=claude status=needs-permission]
-claude asks permission to: Bash: touch notes.txt
-The turn is paused until you answer. Decide as you would for your own tool call:
-  allow: subagent allow claude-1a2b3c 'Bash: touch notes.txt'
-  deny:  subagent deny claude-1a2b3c
-```
-
-- Judge the request exactly as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
-- To approve, run the printed `allow` command as its own command. It repeats the request word for word (the worker refuses an `allow` whose text does not match), so whatever reviews your commands sees what you are approving. `subagent allow` is deliberately not on any allowlist.
+- Judge the request as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
+- Run the printed `subagent allow <session> <request-id> '<operation JSON>'` command on its own. The JSON contains the provider, session working directory and full ACP permission request. The worker checks both the request ID and the exact operation. `subagent show <session>` prints the command again.
+- Long edits use the same approval flow. If the reviewing interface clips the operation, inspect the complete command before approving. If the shell cannot accept a command that large, deny the request and have the agent submit smaller edits that can each be reviewed.
 - `deny` is always safe.
 - Both wait for the rest of the turn and print its result, or the next request. While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied after `--permission-timeout` seconds (on `spawn`/`send`; default `$SUBAGENT_PERMISSION_TIMEOUT` or 1800), and any further request in that turn is denied at once, since nobody is waiting for its result.
 

@@ -15,6 +15,6 @@ prefix_rule(
     ],
     not_match = [
         "claude -p 'direct call'",
-        "subagent allow claude-a1b2c3 'Bash: rm -rf build'",
+        "subagent allow claude-a1b2c3 request-id '{}'",
     ],
 )
