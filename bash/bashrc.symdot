@@ -21,4 +21,8 @@ elif [ -f "/etc/bash_completion" ]; then
 fi
 source "$DOTFILES/bash/completion.bash"
 
-[ -f "$HOME/.local.bash" ] && { source "$HOME/.local.bash" || true; }
+# An if (not `[ -f ] && ...`) so a missing file doesn't leave the new shell's $?
+# at 1
+if [ -f "$HOME/.local.bash" ]; then
+    source "$HOME/.local.bash" || true
+fi
