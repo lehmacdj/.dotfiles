@@ -246,6 +246,12 @@ if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
     # Use brew-bundle to install homebrew formulas in a good order
     brew bundle --file="$DOTFILES/Brewfile"
 
+    if command -v npm >/dev/null 2>&1; then
+        log 1 ""
+        log 0 "Installing subagent ACP adapters..."
+        "$DOTFILES/bin/subagent" update
+    fi
+
     # allow unsigned qlgenerators to be used
     # workaround documented/taken from here: https://github.com/whomwah/qlstephen#readme
     if compgen -G "$HOME/Library/QuickLook/*.qlgenerator" > /dev/null; then

@@ -3,7 +3,7 @@ name: subagent
 description: Delegate tasks to and send follow-up messages to claude, codex, or agy as headless subagents via the `subagent` CLI. Use whenever delegating work across providers, asking another provider for a second opinion or implementation, or continuing an already-spawned cross-provider subagent session.
 ---
 
-Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn and message persistent `claude`, `codex`, or `agy` subagents. Do not invoke `claude`, `codex`, or `agy` directly via shell with raw permission flags—the wrapper runs a lightweight background worker per active session over each provider's native persistent protocol (`claude` stream-json, `codex app-server`, `agy acp`), runs each provider in its auto mode under your own provider settings, passes permission requests the provider cannot settle itself up to you, strips nested-agent environment variables, and automatically revives stopped sessions on follow-up.
+Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn and message persistent `claude`, `codex`, or `agy` subagents. Do not invoke `claude`, `codex`, or `agy` directly via shell with raw permission flags—the wrapper runs a lightweight background worker per active session over ACP (`claude-agent-acp`, `codex-acp`, `agy acp`), runs each provider in its auto mode under your own provider settings, passes permission requests the provider cannot settle itself up to you, strips nested-agent environment variables, and automatically revives stopped sessions on follow-up.
 
 ## Spawn a subagent
 
@@ -44,15 +44,14 @@ Each provider settles most tool calls itself (`claude` auto mode and its sandbox
 ```text
 [subagent id=claude-1a2b3c provider=claude status=needs-permission]
 claude asks permission to: Bash: touch notes.txt
-reason: rule from localSettings
 The turn is paused until you answer. Decide as you would for your own tool call:
   allow: subagent allow claude-1a2b3c 'Bash: touch notes.txt'
-  deny:  subagent deny claude-1a2b3c [--message 'why']
+  deny:  subagent deny claude-1a2b3c
 ```
 
 - Judge the request exactly as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
 - To approve, run the printed `allow` command as its own command. It repeats the request word for word (the worker refuses an `allow` whose text does not match), so whatever reviews your commands sees what you are approving. `subagent allow` is deliberately not on any allowlist.
-- `deny` is always safe; `--message` tells the subagent why.
+- `deny` is always safe.
 - Both wait for the rest of the turn and print its result, or the next request. While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied after `--permission-timeout` seconds (on `spawn`/`send`; default `$SUBAGENT_PERMISSION_TIMEOUT` or 1800), and any further request in that turn is denied at once, since nobody is waiting for its result.
 
 ## Inspect, stop, attach, and clean up sessions
@@ -65,12 +64,13 @@ subagent stop <id>...     # Stop workers (and the sessions they spawned), keepin
 subagent stop --all       # Stop all running background workers
 subagent attach <id>      # Take over a session interactively in its native CLI
 subagent rm <id>...       # Stop workers and forget the sessions (and the sessions they spawned)
+subagent update           # Install or refresh managed ACP adapters (claude-agent-acp, codex-acp)
 ```
 
 ## Sandbox and invocation hygiene
 
 - `subagent` launches another provider CLI that needs outbound API access, its own credential/session files, and its own sandbox. Run `subagent ...` as its own standalone command (do not chain unrelated shell commands with `&&`, `;`, or `$(...)`) so allowlist prefix rules match cleanly.
 - If your shell tool runs inside a sandbox with no network access, invoke `subagent` with sandbox bypass/escalation enabled (`BypassSandbox: true` in `agy`, escalated command execution in `codex`; `claude` excludes `subagent` from its sandbox when configured).
-- Each provider enforces its own policy under your settings (`claude` uses `--permission-mode auto` with your user settings/sandbox; `codex` uses `workspace-write` + `on-request` with the approvals reviewer from your `config.toml`; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass.
+- Each provider enforces its own policy under your settings (`claude` uses `claude-agent-acp` in `auto` mode with your `~/.claude/settings.json` sandbox; `codex` uses `codex-acp` in `agent` auto-review mode with your `~/.codex/config.toml` sandbox; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass. Managed npm adapters live in `~/.local/share/subagent/acp/`, install lazily on first use, and refresh in the background when stale or after the underlying CLI updates.
 - Sessions spawned from inside a subagent record it as their parent; stopping or removing the parent (or its worker idling out) stops them too.
 - Avoid spawning your own provider unless specifically requested; prefer native subagents for same-provider delegation and `subagent` for cross-provider delegation.
