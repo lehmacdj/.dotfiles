@@ -25,6 +25,8 @@ from typing import Any, Callable, Iterator
 
 PROVIDERS = ("claude", "codex", "agy")
 DEFAULT_IDLE_TIMEOUT = 1800.0  # 30 minutes
+# How long a paused turn waits for allow/deny before denying the request.
+DEFAULT_PERMISSION_TIMEOUT = 1800.0
 WORKER_START_TIMEOUT = 15.0
 CLIENT_READ_TIMEOUT = 5.0
 CHILD_STOP_GRACE = 3.0
@@ -36,6 +38,10 @@ EXIT_NEEDS_PERMISSION = 3
 # that sessions spawned from inside a subagent record it as their parent.
 PARENT_ENV = "SUBAGENT_PARENT"
 SUMMARY_LIMIT = 400
+NOBODY_ANSWERED = (
+    "Nobody answered this permission request in time; carry on without it "
+    "and do not ask again this turn."
+)
 
 STRIPPED_ENV_KEYS = {
     "CLAUDECODE",
@@ -94,15 +100,21 @@ def now_iso() -> str:
     )
 
 
-def default_idle_timeout() -> float:
-    raw = os.environ.get("SUBAGENT_IDLE_TIMEOUT")
-    if not raw:
-        return DEFAULT_IDLE_TIMEOUT
+def seconds_setting(
+    flag_value: float | None, env_name: str, default: float
+) -> float:
+    """A duration from its flag, else its environment variable, else default."""
+    if flag_value is not None and flag_value > 0:
+        return flag_value
     try:
-        val = float(raw)
-        return val if val > 0 else DEFAULT_IDLE_TIMEOUT
+        val = float(os.environ.get(env_name) or default)
     except ValueError:
-        return DEFAULT_IDLE_TIMEOUT
+        return default
+    return val if val > 0 else default
+
+
+def default_idle_timeout() -> float:
+    return seconds_setting(None, "SUBAGENT_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)
 
 
 def base_state_dir() -> Path:
@@ -1457,6 +1469,8 @@ def run_worker_main(args: argparse.Namespace) -> int:
     # The connection waiting for the current turn's outcome, if any.
     client: socket.socket | None = None
     request_count = 0
+    # Set per turn by the request that started it.
+    permission_timeout = DEFAULT_PERMISSION_TIMEOUT
     driver = make_driver(
         provider=args.provider,
         cwd=args.cwd,
@@ -1502,6 +1516,14 @@ def run_worker_main(args: argparse.Namespace) -> int:
     def ask_permission(request: dict[str, Any]) -> dict[str, Any]:
         """Pause the turn: hand the request to the caller, wait for an answer."""
         nonlocal client, request_count
+        if client is None:
+            # An earlier request this turn went unanswered, so the caller is
+            # gone: waiting again would only keep the worker up for nothing.
+            return {
+                "allow": False,
+                "timed_out": True,
+                "message": NOBODY_ANSWERED,
+            }
         request_count += 1
         request = {**request, "request_id": f"req-{request_count}"}
         pending = pending_path(args.id)
@@ -1514,12 +1536,16 @@ def run_worker_main(args: argparse.Namespace) -> int:
                 "session_id": driver.native_session_id,
             }
         )
-        give_up = time.monotonic() + idle_timeout
+        give_up = time.monotonic() + permission_timeout
         try:
             while True:
                 remaining = give_up - time.monotonic()
                 if remaining <= 0:
-                    return {"allow": False, "timed_out": True}
+                    return {
+                        "allow": False,
+                        "timed_out": True,
+                        "message": NOBODY_ANSWERED,
+                    }
                 ready, _, _ = select.select([srv], [], [], min(remaining, 5.0))
                 if not ready:
                     if socket_replaced():
@@ -1642,6 +1668,11 @@ def run_worker_main(args: argparse.Namespace) -> int:
                 continue
 
             client = conn
+            permission_timeout = seconds_setting(
+                req.get("permission_timeout"),
+                "SUBAGENT_PERMISSION_TIMEOUT",
+                DEFAULT_PERMISSION_TIMEOUT,
+            )
             last_active = time.monotonic()
             try:
                 res = driver.run_turn(
@@ -1838,11 +1869,23 @@ def run_turn_on_worker(
     model: str | None,
     effort: str | None,
     timeout: float | None,
+    permission_timeout: float | None = None,
 ) -> dict[str, Any]:
     return request_worker(
         session_key,
         worker_pid,
-        {"op": "turn", "prompt": prompt, "model": model, "effort": effort},
+        {
+            "op": "turn",
+            "prompt": prompt,
+            "model": model,
+            "effort": effort,
+            # Resolved here: a warm worker's environment may be stale.
+            "permission_timeout": seconds_setting(
+                permission_timeout,
+                "SUBAGENT_PERMISSION_TIMEOUT",
+                DEFAULT_PERMISSION_TIMEOUT,
+            ),
+        },
         timeout,
     )
 
@@ -2038,6 +2081,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 model=args.model,
                 effort=args.effort,
                 timeout=args.timeout,
+                permission_timeout=args.permission_timeout,
             )
         except SubagentError as exc:
             stop_worker(session_key, holding_send_lock=True)
@@ -2149,6 +2193,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 model=model,
                 effort=effort,
                 timeout=args.timeout,
+                permission_timeout=args.permission_timeout,
             )
         except ConnectFailed:
             # Worker exited before we connected; prompt was never sent, safe to revive.
@@ -2174,6 +2219,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 model=model,
                 effort=effort,
                 timeout=args.timeout,
+                permission_timeout=args.permission_timeout,
             )
 
         if result.get("ok") or result.get("status") == "needs_permission":
@@ -2396,6 +2442,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Idle seconds before background worker exits (default: 1800)",
     )
     p_spawn.add_argument(
+        "--permission-timeout",
+        type=float,
+        help=(
+            "Seconds a paused turn waits for allow/deny before denying "
+            "(default: $SUBAGENT_PERMISSION_TIMEOUT or 1800)"
+        ),
+    )
+    p_spawn.add_argument(
         "--json", action="store_true", help="Emit JSON output"
     )
     p_spawn.set_defaults(func=cmd_spawn)
@@ -2424,6 +2478,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--idle-timeout",
         type=float,
         help="Idle seconds before revived worker exits (default: 1800)",
+    )
+    p_send.add_argument(
+        "--permission-timeout",
+        type=float,
+        help=(
+            "Seconds a paused turn waits for allow/deny before denying "
+            "(default: $SUBAGENT_PERMISSION_TIMEOUT or 1800)"
+        ),
     )
     p_send.add_argument("--json", action="store_true", help="Emit JSON output")
     p_send.set_defaults(func=cmd_send)

@@ -53,7 +53,7 @@ The turn is paused until you answer. Decide as you would for your own tool call:
 - Judge the request exactly as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
 - To approve, run the printed `allow` command as its own command. It repeats the request word for word (the worker refuses an `allow` whose text does not match), so whatever reviews your commands sees what you are approving. `subagent allow` is deliberately not on any allowlist.
 - `deny` is always safe; `--message` tells the subagent why.
-- Both wait for the rest of the turn and print its result, or the next request. While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied once the idle timeout passes.
+- Both wait for the rest of the turn and print its result, or the next request. While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied after `--permission-timeout` seconds (on `spawn`/`send`; default `$SUBAGENT_PERMISSION_TIMEOUT` or 1800), and any further request in that turn is denied at once, since nobody is waiting for its result.
 
 ## Inspect, stop, attach, and clean up sessions
 
