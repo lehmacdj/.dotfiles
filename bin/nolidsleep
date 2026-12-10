@@ -2,6 +2,7 @@
 # Keep the Mac awake with the lid closed until a time spec elapses, then put
 # lid sleep back the way it was.
 #
+#   nolidsleep           show whether lid sleep is disabled and time left
 #   nolidsleep 2h30      nolidsleep 18:30      nolidsleep claude
 #   nolidsleep --stop    end it early
 #
@@ -28,7 +29,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Optional
+from typing import Optional, Tuple
 
 PID_FILE = "/var/run/nolidsleep.pid"
 STOP_TIMEOUT_SECONDS = 10
@@ -63,8 +64,27 @@ def set_sleep_disabled(disabled: bool) -> None:
     )
 
 
-def running_pid() -> Optional[int]:
-    """The pid of the running nolidsleep, if there is one.
+def parse_pid_file(content: str) -> Optional[Tuple[int, Optional[float]]]:
+    parts = content.split()
+    if not parts:
+        return None
+    try:
+        pid = int(parts[0])
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    deadline: Optional[float] = None
+    if len(parts) >= 2:
+        try:
+            deadline = float(parts[1])
+        except ValueError:
+            deadline = None
+    return (pid, deadline)
+
+
+def running_info() -> Optional[Tuple[int, Optional[float]]]:
+    """The (pid, deadline) of the running nolidsleep, if there is one.
 
     The running one holds a lock on PID_FILE for as long as it lives, so a
     stale file (from a SIGKILL, say) or a reused pid can't be mistaken for it.
@@ -74,49 +94,104 @@ def running_pid() -> Optional[int]:
             try:
                 fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                return int(f.read().strip() or 0) or None
+                return parse_pid_file(f.read())
             return None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
 
 
-def claim_pid_file():
-    """Lock PID_FILE and record this process in it; keep the result open."""
+def claim_pid_file(deadline: float):
+    """Lock PID_FILE and record this process and deadline; keep it open."""
     f = open(PID_FILE, "a+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        f.close()
         raise RuntimeError("another nolidsleep started at the same time")
+    os.fchmod(f.fileno(), 0o644)
+    f.seek(0)
     f.truncate(0)
-    f.write(f"{os.getpid()}\n")
+    f.write(f"{os.getpid()} {deadline}\n")
     f.flush()
     return f
 
 
+def format_duration(seconds: float) -> str:
+    total = max(1, round(seconds)) if seconds > 0 else 0
+    if total == 0:
+        return "0s"
+    parts = []
+    for suffix, unit in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        value, total = divmod(total, unit)
+        if value:
+            parts.append(f"{value}{suffix}")
+    return " ".join(parts)
+
+
+def format_status(
+    disabled: bool,
+    info: Optional[Tuple[int, Optional[float]]],
+    now: Optional[float] = None,
+) -> str:
+    if info is None:
+        if disabled:
+            return (
+                "nolidsleep is inactive, but lid sleep is disabled "
+                "(restore with `sudo pmset -a disablesleep 0`)."
+            )
+        return "nolidsleep is inactive."
+
+    pid, deadline = info
+    if deadline is not None:
+        if now is None:
+            now = time.time()
+        end = datetime.datetime.fromtimestamp(deadline)
+        remaining = format_duration(deadline - now)
+        detail = f"until {end:%a %H:%M:%S} ({remaining} left)"
+    else:
+        detail = f"(pid {pid}; time left unknown)"
+
+    if disabled:
+        return f"nolidsleep is active {detail}."
+    return f"nolidsleep is running {detail}, but lid sleep was re-enabled."
+
+
 def stop_running() -> bool:
     """Stop a running nolidsleep and wait until it has restored lid sleep."""
-    pid = running_pid()
-    if pid is None:
+    info = running_info()
+    if info is None:
         return False
+    pid, _ = info
     os.kill(pid, signal.SIGTERM)
     give_up = time.monotonic() + STOP_TIMEOUT_SECONDS
-    while running_pid() == pid:
+    while (current := running_info()) is not None and current[0] == pid:
         if time.monotonic() > give_up:
             raise RuntimeError(f"nolidsleep (pid {pid}) did not stop")
         time.sleep(0.1)
     return True
 
 
-def detach() -> None:
-    """Fork into the background, as a session of its own with no terminal."""
+def detach(after_fork):
+    """Fork into the background, waiting for after_fork in the child."""
     sys.stdout.flush()
     sys.stderr.flush()
+    read_fd, write_fd = os.pipe()
     if os.fork() > 0:
+        os.close(write_fd)
+        os.read(read_fd, 1)
+        os.close(read_fd)
         os._exit(0)
+    os.close(read_fd)
     os.setsid()
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)
+    if devnull > 2:
+        os.close(devnull)
+    try:
+        return after_fork()
+    finally:
+        os.close(write_fd)
 
 
 def raise_interrupt(signum, frame):
@@ -142,9 +217,10 @@ def hold_until(deadline: float, foreground: bool) -> int:
         f"{stop_hint} to restore it now."
     )
     try:
-        if not foreground:
-            detach()
-        pid_file = claim_pid_file()  # noqa: F841 (held until exit)
+        if foreground:
+            pid_file = claim_pid_file(deadline)  # noqa: F841 (held until exit)
+        else:
+            pid_file = detach(lambda: claim_pid_file(deadline))  # noqa: F841
         # Wall-clock deadline, checked in short steps, so time the Mac spends
         # asleep anyway (e.g. low battery) counts toward it.
         while (remaining := deadline - time.time()) > 0:
@@ -171,12 +247,17 @@ def sudo_self(*args: str):
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Keep the Mac awake with the lid closed for a while.",
+        description=(
+            "Keep the Mac awake with the lid closed for a while. "
+            "With no arguments, report the current status."
+        ),
     )
     parser.add_argument(
         "time",
         nargs="?",
-        help="how long: 30m, 1h30, 1d, 18:30, 5:31pm, claude, codex, agy",
+        help=(
+            "how long: 30m, 1h30, 1d, 18:30, 5:31pm (as specified in timespec.py)"
+        ),
     )
     parser.add_argument(
         "--no-detach",
@@ -209,7 +290,21 @@ def main() -> int:
             parser.error("--until is internal; pass a time spec instead")
         return hold_until(args.until, foreground=args.no_detach)
     if args.time is None:
-        parser.error("a time spec is required")
+        if args.no_detach:
+            parser.error("--no-detach requires a time spec")
+        disabled = sleep_disabled()
+        try:
+            info = running_info()
+        except PermissionError as error:
+            state = "disabled" if disabled else "enabled"
+            print(
+                f"nolidsleep status unknown "
+                f"(could not read {PID_FILE}: {error}); "
+                f"lid sleep is {state}."
+            )
+            return 0
+        print(format_status(disabled, info))
+        return 0
 
     try:
         delay = load_timespec().resolve_time_arg(args.time)
