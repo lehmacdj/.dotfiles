@@ -3,7 +3,19 @@
 prefix_rule(
     pattern = [
         "subagent",
-        ["spawn", "send", "list", "show", "stop", "rm", "deny"],
+        [
+            "spawn",
+            "send",
+            "wait",
+            "cancel",
+            "steer",
+            "providers",
+            "list",
+            "show",
+            "stop",
+            "rm",
+            "deny",
+        ],
     ],
     decision = "allow",
     justification = "Allow delegating via the subagent wrapper outside the Codex sandbox",

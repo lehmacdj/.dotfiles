@@ -6,6 +6,10 @@
     "allow": [
       "command(subagent spawn)",
       "command(subagent send)",
+      "command(subagent wait)",
+      "command(subagent cancel)",
+      "command(subagent steer)",
+      "command(subagent providers)",
       "command(subagent list)",
       "command(subagent show)",
       "command(subagent stop)",
