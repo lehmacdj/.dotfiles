@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Push mutable, non-conflicted bookmarks (plus any extra targets passed on the
+# command line) after scanning all commits that would be uploaded with
+# jj-gitleaks. Run `jj git push` directly to skip the scan.
+set -euo pipefail
+
+[ -n "${JJ_WORKSPACE_ROOT:-}" ] && cd "$JJ_WORKSPACE_ROOT"
+
+default_revs='bookmarks() & mutable() ~ conflicts()'
+scan_revs="($default_revs)"
+
+add_rev() {
+  [ -n "$1" ] && scan_revs="$scan_revs | ($1)"
+}
+
+add_ref_targets() {
+  local kind="$1" pat="$2" cids cid
+  cids=$(jj "$kind" list --no-pager \
+    -T 'if(!remote, added_targets.map(|c| c.commit_id()).join("\n") ++ "\n")' \
+    -- "$pat" 2>/dev/null)
+  while IFS= read -r cid; do
+    [ -n "$cid" ] && scan_revs="$scan_revs | $cid"
+  done <<< "$cids"
+}
+
+args=("$@")
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  arg="${args[$i]}"
+  case "$arg" in
+    -h|--help)
+      exec jj git push "$@"
+      ;;
+    --all|--tracked)
+      scan_revs="$scan_revs | bookmarks() | tags()"
+      ;;
+    -c|--change|-r|--revision|--revisions)
+      i=$((i + 1))
+      [ "$i" -lt "${#args[@]}" ] && add_rev "${args[$i]}"
+      ;;
+    --change=*|--revision=*|--revisions=*)
+      add_rev "${arg#*=}"
+      ;;
+    -c?*|-r?*)
+      add_rev "${arg#??}"
+      ;;
+    --named)
+      i=$((i + 1))
+      if [ "$i" -lt "${#args[@]}" ] && [[ ${args[$i]} == *=* ]]; then
+        add_rev "${args[$i]#*=}"
+      fi
+      ;;
+    --named=*)
+      val="${arg#--named=}"
+      [[ $val == *=* ]] && add_rev "${val#*=}"
+      ;;
+    -b|--bookmark)
+      i=$((i + 1))
+      [ "$i" -lt "${#args[@]}" ] && add_ref_targets bookmark "${args[$i]}"
+      ;;
+    --bookmark=*)
+      add_ref_targets bookmark "${arg#*=}"
+      ;;
+    -b?*)
+      add_ref_targets bookmark "${arg#-b}"
+      ;;
+    -t|--tag)
+      i=$((i + 1))
+      [ "$i" -lt "${#args[@]}" ] && add_ref_targets tag "${args[$i]}"
+      ;;
+    --tag=*)
+      add_ref_targets tag "${arg#*=}"
+      ;;
+    -t?*)
+      add_ref_targets tag "${arg#-t}"
+      ;;
+    --remote|-o|--option|--at-operation|--at-op|--color|--config|--config-file)
+      i=$((i + 1))
+      ;;
+    --)
+      break
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+jj-gitleaks "$scan_revs"
+exec jj git push --revisions "$default_revs" "$@"

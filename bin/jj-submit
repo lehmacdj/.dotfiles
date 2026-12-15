@@ -22,6 +22,7 @@ if [ -z "$bookmark_exists" ]; then
 else
   jj bookmark set -r "$change" "$bookmark_name"
 fi
+jj-gitleaks "$change"
 jj git push --bookmark "$bookmark_name" --allow-new
 
 if command -v gt >/dev/null 2>&1; then
