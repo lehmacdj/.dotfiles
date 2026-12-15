@@ -69,6 +69,12 @@
 [init]
   defaultBranch = main
   templateDir = ~/.config/git/template
+[hook "gitleaks"]
+  # block commits that add secrets, in every repo. Config-based hooks run
+  # alongside a repo's own hooks (unlike a global core.hooksPath).
+  # Opt a repo out with `git config hook.gitleaks.enabled false`
+  event = pre-commit
+  command = gitleaks git --pre-commit --staged --redact --verbose --no-banner --log-level warn
 [rebase]
   autosquash = true
   # don't flatten merges (i.e. makes --rebase-merges the default for git rebase)

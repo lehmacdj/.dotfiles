@@ -23,6 +23,7 @@ brew 'ssh-copy-id'
 brew 'unar'
 brew 'p7zip'
 brew 'gh'
+brew 'gitleaks' # secret scanning in the global pre-commit hook (git.symconfig)
 brew 'ffmpeg'
 brew 'librsvg' # needed for svg -> raster conversion with imagemagick
 brew 'imagemagick'
