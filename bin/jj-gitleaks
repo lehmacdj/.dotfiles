@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Scan the commits that pushing REVSET would upload for secrets, i.e. the
+# part of ::REVSET not already on a remote.
+#
+# jj runs no git hooks (it has no commit hooks and `jj git push` passes
+# --no-verify to git), so the `jj push` alias calls this instead of relying on
+# a pre-push hook. Running `jj git push` directly skips the scan.
+#
+# Usage: jj-gitleaks [REVSET]   (default: bookmarks())
+set -euo pipefail
+
+heads="${1:-bookmarks()}"
+cd "$(jj root)"
+# space-separated with no trailing space: gitleaks would pass an empty argument
+commits=$(jj log --no-graph -r "remote_bookmarks()..($heads) ~ root()" \
+  -T 'commit_id ++ "\n"' | paste -sd ' ' -)
+[ -n "$commits" ] || exit 0
+git_dir=$(jj git root)
+# gitleaks exits 0 when git fails, so check the commits exist first
+# shellcheck disable=SC2086 # $commits is a list of hashes
+git --git-dir "$git_dir" rev-list --no-walk $commits >/dev/null
+
+config=()
+[ -f .gitleaks.toml ] && config=(--config .gitleaks.toml)
+status=0
+# --no-walk: scan exactly these commits rather than all of their ancestors.
+# Findings go to stdout; the log (stderr) is captured to check for errors
+{
+  errors=$(gitleaks git "$git_dir" ${config[@]+"${config[@]}"} \
+    --log-opts="--no-walk $commits" \
+    --redact --verbose --no-banner --log-level warn 2>&1 >&3) || status=$?
+} 3>&1
+[ -z "$errors" ] || printf '%s\n' "$errors" >&2
+# ...and it also exits 0 after logging any other error, so treat one as failure
+if [[ $errors == *ERR* ]]; then
+  echo "jj-gitleaks: gitleaks failed, so the scan is incomplete; not pushing" >&2
+  exit 1
+elif [ "$status" -ne 0 ]; then
+  echo "jj-gitleaks: not pushing. Remove the secret from the commit; for a false" >&2
+  echo "positive add a gitleaks:allow comment or a .gitleaksignore entry" >&2
+  exit 1
+fi

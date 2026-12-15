@@ -27,7 +27,12 @@ rebase-all = [
   "-d", "trunk()"
 ]
 pull = ["util", "exec", "--", "bash", "-c", "jj git fetch && jj rebase-all && jj simplify-parents"]
-push = ["git", "push", "--revisions", "bookmarks() & mutable() ~ conflicts()"]
+# jj runs no git hooks, so scan what this would upload for secrets first
+# (bin/jj-gitleaks); `jj git push` skips the scan
+push = ["util", "exec", "--", "bash", "-c", '''
+revs='bookmarks() & mutable() ~ conflicts()'
+jj-gitleaks "$revs" && jj git push --revisions "$revs" "$@"
+''', "jj-push"]
 sq = ["squash"]
 pp = ["util", "exec", "--", "bash", "-c", "jj pull && jj push"]
 tug = ["util", "exec", "--", "jj-tug"]
