@@ -373,6 +373,75 @@ def run_prompt(req_id, prompt_text):
         send({"jsonrpc": "2.0", "id": active_req_id, "result": {"stopReason": "end_turn"}})
         return
 
+    if "EDIT_FILE" in prompt_text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-edit-1",
+                    "kind": "edit",
+                    "name": "Edit",
+                    "title": "Edit src/app.py",
+                    "status": "in_progress",
+                    "rawInput": {"file_path": "src/app.py", "old_string": "a", "new_string": "b"},
+                    "locations": [{"path": "src/app.py"}],
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-edit-1",
+                    "status": "completed",
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 12345,
+                    "size": 1000000,
+                    "cost": {"amount": 0.0125, "currency": "USD"},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "edited src/app.py"},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 10000,
+                    "outputTokens": 2345,
+                    "cachedReadTokens": 500,
+                    "totalTokens": 12345,
+                },
+            },
+        })
+        return
+
     send({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -387,7 +456,14 @@ def run_prompt(req_id, prompt_text):
             },
         },
     })
-    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    send({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+        },
+    })
 
 
 for raw in sys.stdin:
@@ -404,7 +480,15 @@ for raw in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"protocolVersion": 1, "agentCapabilities": {}, "_meta": meta},
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": f"fake-{PROVIDER}-acp", "version": "1.2.3"},
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": True},
+                    "mcpCapabilities": {"http": True},
+                },
+                "_meta": meta,
+            },
         })
     elif method == "session/new":
         trace({"method": "session/new", "_meta": params.get("_meta")})
@@ -546,14 +630,18 @@ class SubagentTestBase(unittest.TestCase):
 
 class CoreAndFeedbackTests(SubagentTestBase):
     def test_model_in_header_and_json_and_warm_send(self) -> None:
-        res = self.run_cli(["spawn", "agy", "--name", "n1", "hello"], check=True)
+        res = self.run_cli(
+            ["spawn", "-w", "agy", "--name", "n1", "hello"], check=True
+        )
         header = res.stdout.splitlines()[0]
         self.assertIn("provider=agy", header)
         self.assertIn("model=gemini-4-neon", header)
         self.assertIn("turn=1", header)
         self.assertIn("reply:hello", res.stdout)
 
-        res2 = self.run_cli(["send", "n1", "--json", "followup"], check=True)
+        res2 = self.run_cli(
+            ["send", "--wait", "n1", "--json", "followup"], check=True
+        )
         data = json.loads(res2.stdout)
         self.assertEqual(data["provider"], "agy")
         self.assertEqual(data["model"], "gemini-4-neon")
@@ -561,6 +649,7 @@ class CoreAndFeedbackTests(SubagentTestBase):
         self.assertEqual(data["effort"], "high")
         self.assertEqual(data["turn"], 2)
         self.assertTrue(data["ok"])
+        self.assertEqual(data["usage"]["total_tokens"], 120)
 
         # Same warm ACP child PID handled both turns.
         prompts = [t for t in self.read_traces() if t.get("method") == "session/prompt"]
@@ -569,7 +658,9 @@ class CoreAndFeedbackTests(SubagentTestBase):
 
     def test_prompt_from_dash_f_stdin_and_conflict(self) -> None:
         res = self.run_cli(
-            ["spawn", "claude", "-f", "-"], stdin_text="from stdin", check=True
+            ["spawn", "-w", "claude", "-f", "-"],
+            stdin_text="from stdin",
+            check=True,
         )
         self.assertIn("reply:from stdin", res.stdout)
 
@@ -579,7 +670,7 @@ class CoreAndFeedbackTests(SubagentTestBase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("not both", bad.stderr)
 
-    def test_providers_and_model_aliases(self) -> None:
+    def test_providers_capabilities_and_model_aliases(self) -> None:
         res = self.run_cli(["providers", "--json"], check=True)
         catalog = json.loads(res.stdout)
         self.assertEqual(catalog["agy"]["default_model"], "gemini-4-neon")
@@ -589,30 +680,49 @@ class CoreAndFeedbackTests(SubagentTestBase):
         self.assertTrue(catalog["codex"]["steering"])
         self.assertTrue(catalog["agy"]["steering"])
 
+        # Ground-truth capabilities exposed in providers --json.
+        claude_caps = catalog["claude"]["capabilities"]
+        self.assertEqual(claude_caps["default_mode"], "auto")
+        self.assertEqual(claude_caps["agent_info"]["name"], "fake-claude-acp")
+        self.assertEqual(claude_caps["mcp_capabilities"], {"http": True})
+        self.assertEqual(claude_caps["prompt_capabilities"], {"image": True})
+        self.assertIsInstance(claude_caps["configured_mcp_servers"], list)
+        if sys.platform == "darwin":
+            self.assertIn("accessibility", claude_caps["host_tcc"])
+            self.assertIn("screen_recording", claude_caps["host_tcc"])
+
         # Text output is clean and readable.
         txt = self.run_cli(["providers"], check=True)
         self.assertIn("gemini-4-neon", txt.stdout)
         self.assertIn("gpt-6.2-astra", txt.stdout)
+        if sys.platform == "darwin":
+            self.assertIn("host_tcc:", txt.stdout)
 
         # Alias resolution: neon -> agy/gemini-4-neon, opus -> claude/opus, sol -> codex/gpt-6.2-sol
-        r_neon = self.run_cli(["spawn", "neon", "--json", "hi neon"], check=True)
+        r_neon = self.run_cli(
+            ["spawn", "-w", "neon", "--json", "hi neon"], check=True
+        )
         d_neon = json.loads(r_neon.stdout)
         self.assertEqual(d_neon["provider"], "agy")
         self.assertEqual(d_neon["model"], "gemini-4-neon")
 
-        r_opus = self.run_cli(["spawn", "opus", "--json", "hi opus"], check=True)
+        r_opus = self.run_cli(
+            ["spawn", "-w", "opus", "--json", "hi opus"], check=True
+        )
         d_opus = json.loads(r_opus.stdout)
         self.assertEqual(d_opus["provider"], "claude")
         self.assertEqual(d_opus["model"], "opus")
 
-        r_sol = self.run_cli(["spawn", "sol", "--json", "hi sol"], check=True)
+        r_sol = self.run_cli(
+            ["spawn", "-w", "sol", "--json", "hi sol"], check=True
+        )
         d_sol = json.loads(r_sol.stdout)
         self.assertEqual(d_sol["provider"], "codex")
         self.assertEqual(d_sol["model"], "gpt-6.2-sol")
 
         # Short --model override within a provider also resolves.
         r_carbon = self.run_cli(
-            ["spawn", "agy", "--model", "carbon", "--json", "hi carbon"],
+            ["spawn", "-w", "agy", "--model", "carbon", "--json", "hi carbon"],
             check=True,
         )
         self.assertEqual(json.loads(r_carbon.stdout)["model"], "gemini-4-carbon")
@@ -628,15 +738,18 @@ class CoreAndFeedbackTests(SubagentTestBase):
 
     def test_codex_mode_verification_edge_cases(self) -> None:
         r_full = self.run_cli(
-            ["spawn", "codex", "hi"],
+            ["spawn", "-w", "codex", "hi"],
             extra_env={"FAKE_FORCE_MODE": "agent-full-access"},
         )
         self.assertNotEqual(r_full.returncode, 0)
         self.assertIn("full access", r_full.stderr)
+        # Failed turn-1 spawn before session creation cleans up session state.
+        ls_after = self.run_cli(["list", "--json"], check=True)
+        self.assertEqual(json.loads(ls_after.stdout), [])
 
         # Config-only mode response (no legacy modes block) works cleanly.
         r_cfg = self.run_cli(
-            ["spawn", "codex", "--json", "cfg only"],
+            ["spawn", "-w", "codex", "--json", "cfg only"],
             extra_env={"FAKE_CONFIG_ONLY_MODES": "1"},
             check=True,
         )
@@ -644,7 +757,7 @@ class CoreAndFeedbackTests(SubagentTestBase):
 
         # Conflicting modes vs configOptions is rejected before sending prompt.
         r_conf = self.run_cli(
-            ["spawn", "codex", "conflict"],
+            ["spawn", "-w", "codex", "conflict"],
             extra_env={"FAKE_CONFLICT_MODE": "agent-full-access"},
         )
         self.assertNotEqual(r_conf.returncode, 0)
@@ -652,17 +765,27 @@ class CoreAndFeedbackTests(SubagentTestBase):
 
 
 class AsyncAndControlTests(SubagentTestBase):
-    def test_async_parallel_wait_any_and_all_and_timeout(self) -> None:
+    def test_async_default_parallel_wait_any_and_all_and_non_destructive_timeout(
+        self,
+    ) -> None:
+        # spawn is async by default (no --async flag needed).
         s1 = self.run_cli(
-            ["spawn", "--async", "claude", "--name", "fast", "--json", "SLOW:0.35"],
+            ["spawn", "claude", "--name", "fast", "--json", "SLOW:0.35"],
             check=True,
         )
         s2 = self.run_cli(
-            ["spawn", "--async", "codex", "--name", "slow", "--json", "SLOW:1.2"],
+            ["spawn", "codex", "--name", "slow", "--json", "SLOW:1.2"],
             check=True,
         )
         self.assertEqual(json.loads(s1.stdout)["status"], "running")
         self.assertEqual(json.loads(s2.stdout)["status"], "running")
+
+        # --timeout without --wait is rejected cleanly.
+        bad_to = self.run_cli(
+            ["spawn", "claude", "--timeout", "5", "hello"]
+        )
+        self.assertNotEqual(bad_to.returncode, 0)
+        self.assertIn("--timeout requires --wait", bad_to.stderr)
 
         # wait --timeout 0.1 on slow exits 124 and does NOT kill slow.
         wt = self.run_cli(["wait", "slow", "--timeout", "0.1", "--json"])
@@ -685,9 +808,33 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertEqual(len(all_data["results"]), 2)
         self.assertIn("done:SLOW:1.2", all_data["results"][1]["response"])
 
+        # spawn --wait --timeout exits 124 and leaves the worker running!
+        sp_to = self.run_cli(
+            [
+                "spawn",
+                "--wait",
+                "--timeout",
+                "0.15",
+                "claude",
+                "--name",
+                "sp-to",
+                "--json",
+                "SLOW:0.7",
+            ]
+        )
+        self.assertEqual(sp_to.returncode, 124)
+        sp_to_data = json.loads(sp_to.stdout)
+        self.assertTrue(sp_to_data["timed_out"])
+        self.assertTrue(sp_to_data["id"].startswith("claude-"))
+
+        # Worker is still alive and finishes cleanly when waited on.
+        w_sp = self.run_cli(["wait", "sp-to", "--json"], check=True)
+        self.assertTrue(json.loads(w_sp.stdout)["ok"])
+        self.assertIn("done:SLOW:0.7", json.loads(w_sp.stdout)["response"])
+
     def test_live_activity_show_and_list_mid_turn(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "claude", "--name", "obs", "SLOW:1.2"],
+            ["spawn", "claude", "--name", "obs", "SLOW:1.2"],
             check=True,
         )
         # Poll briefly until tool_call activity appears.
@@ -701,6 +848,7 @@ class AsyncAndControlTests(SubagentTestBase):
                 found_tool = True
                 self.assertIn("working...", data.get("response", ""))
                 self.assertTrue(data.get("last_activity"))
+                self.assertIsInstance(data.get("capabilities"), dict)
                 break
             time.sleep(0.05)
         self.assertTrue(found_tool, "expected live tool_call activity mid-turn")
@@ -717,15 +865,92 @@ class AsyncAndControlTests(SubagentTestBase):
         self.run_cli(["wait", "obs"], check=True)
         # Verify tool_call_update without title/rawInput preserved pytest -q.
         sh_done = self.run_cli(["show", "obs", "--activity", "--json"], check=True)
-        done_acts = json.loads(sh_done.stdout)["activity"]
+        done_data = json.loads(sh_done.stdout)
+        done_acts = done_data["activity"]
         tool_acts = [a for a in done_acts if a.get("kind") == "tool"]
         self.assertEqual(len(tool_acts), 1)
         self.assertEqual(tool_acts[0]["status"], "completed")
         self.assertIn("pytest -q", tool_acts[0]["summary"])
+        self.assertEqual(done_data["tool_calls"], 1)
+
+    def test_events_stream_filtering_and_telemetry(self) -> None:
+        r = self.run_cli(
+            ["spawn", "-w", "claude", "--name", "ev", "--json", "EDIT_FILE"],
+            check=True,
+        )
+        data = json.loads(r.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["tool_calls"], 1)
+        self.assertEqual(data["files_touched"], ["src/app.py"])
+        self.assertEqual(data["usage"]["input_tokens"], 10000)
+        self.assertEqual(data["usage"]["output_tokens"], 2345)
+        self.assertEqual(data["usage"]["cached_read_tokens"], 500)
+        self.assertEqual(data["usage"]["total_tokens"], 12345)
+        self.assertEqual(data["cost"], {"amount": 0.0125, "currency": "USD"})
+        self.assertEqual(data["context"], {"used": 12345, "size": 1000000})
+
+        # show --json exposes telemetry and capabilities.
+        sh = self.run_cli(["show", "ev", "--json"], check=True)
+        sh_data = json.loads(sh.stdout)
+        self.assertEqual(sh_data["files_touched"], ["src/app.py"])
+        self.assertEqual(sh_data["tool_calls"], 1)
+        self.assertEqual(sh_data["usage"]["total_tokens"], 12345)
+        self.assertEqual(sh_data["cost"]["amount"], 0.0125)
+        self.assertEqual(sh_data["capabilities"]["mode"], "auto")
+        if sys.platform == "darwin":
+            self.assertIn("host_tcc", sh_data["capabilities"])
+
+        # events dumps structured NDJSON with monotonic seq.
+        ev_res = self.run_cli(["events", "ev"], check=True)
+        events = [json.loads(ln) for ln in ev_res.stdout.splitlines() if ln.strip()]
+        types = [e["type"] for e in events]
+        self.assertEqual(types[0], "turn_start")
+        self.assertIn("tool_call", types)
+        self.assertIn("tool_call_update", types)
+        self.assertIn("usage", types)
+        self.assertIn("message_delta", types)
+        self.assertEqual(types[-1], "turn_end")
+        seqs = [e["seq"] for e in events]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len(set(seqs)), len(seqs))
+        # tool_call event preserves structured rawInput without truncation.
+        tc_ev = next(e for e in events if e["type"] == "tool_call")
+        self.assertEqual(tc_ev["input"]["file_path"], "src/app.py")
+        # turn_end event carries telemetry.
+        end_ev = events[-1]
+        self.assertEqual(end_ev["files_touched"], ["src/app.py"])
+        self.assertEqual(end_ev["tool_calls"], 1)
+        self.assertEqual(end_ev["usage"]["total_tokens"], 12345)
+
+        # --since cursor returns only later events; --tail returns last N.
+        mid_seq = events[2]["seq"]
+        since_res = self.run_cli(["events", "ev", "--since", str(mid_seq)], check=True)
+        since_evs = [json.loads(ln) for ln in since_res.stdout.splitlines() if ln.strip()]
+        self.assertTrue(all(e["seq"] > mid_seq for e in since_evs))
+
+        tail_res = self.run_cli(["events", "ev", "--tail", "2"], check=True)
+        tail_evs = [json.loads(ln) for ln in tail_res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(tail_evs), 2)
+        self.assertEqual(tail_evs[-1]["type"], "turn_end")
+
+        # --timeout without --follow is rejected.
+        bad_ev = self.run_cli(["events", "ev", "--timeout", "1"])
+        self.assertNotEqual(bad_ev.returncode, 0)
+        self.assertIn("--timeout requires --follow", bad_ev.stderr)
+
+        # Live --follow on a running turn streams until turn_end, and --follow --timeout exits 124.
+        self.run_cli(["send", "ev", "SLOW:0.8"], check=True)
+        ev_to = self.run_cli(["events", "ev", "--follow", "--timeout", "0.15", "--turn", "2"])
+        self.assertEqual(ev_to.returncode, 124)
+        ev_follow = self.run_cli(["events", "ev", "-f", "--turn", "2"], check=True)
+        f_events = [json.loads(ln) for ln in ev_follow.stdout.splitlines() if ln.strip()]
+        self.assertTrue(all(e["turn"] == 2 for e in f_events))
+        self.assertEqual(f_events[-1]["type"], "turn_end")
+        self.assertTrue(f_events[-1]["ok"])
 
     def test_cancel_keeps_worker_warm_and_resumable(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "claude", "--name", "can", "SLOW:5.0"],
+            ["spawn", "claude", "--name", "can", "SLOW:5.0"],
             check=True,
         )
         # Wait until prompt is actually in flight.
@@ -745,7 +970,7 @@ class AsyncAndControlTests(SubagentTestBase):
         sh = self.run_cli(["show", "can", "--json"], check=True)
         self.assertEqual(json.loads(sh.stdout)["status"], "warm")
 
-        r2 = self.run_cli(["send", "can", "--json", "after cancel"], check=True)
+        r2 = self.run_cli(["send", "-w", "can", "--json", "after cancel"], check=True)
         self.assertTrue(json.loads(r2.stdout)["ok"])
         prompts = [t for t in self.read_traces() if t.get("method") == "session/prompt"]
         self.assertEqual(len(prompts), 2)
@@ -753,7 +978,7 @@ class AsyncAndControlTests(SubagentTestBase):
 
     def test_steer_supported_and_unsupported_providers(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "codex", "--name", "st-x", "SLOW:0.8"],
+            ["spawn", "codex", "--name", "st-x", "SLOW:0.8"],
             check=True,
         )
         for _ in range(40):
@@ -773,7 +998,7 @@ class AsyncAndControlTests(SubagentTestBase):
 
         # Steering on agy uses mid-turn session/prompt handoff (chained steers too).
         self.run_cli(
-            ["spawn", "--async", "agy", "--name", "st-a", "SLOW:0.8"],
+            ["spawn", "agy", "--name", "st-a", "SLOW:0.8"],
             check=True,
         )
         for _ in range(40):
@@ -811,7 +1036,7 @@ class AsyncAndControlTests(SubagentTestBase):
         no_steer_wrap.chmod(0o755)
         ns_env = {"SUBAGENT_ACP_BIN_CODEX": str(no_steer_wrap)}
         self.run_cli(
-            ["spawn", "--async", "codex", "--name", "st-ns", "SLOW:0.8"],
+            ["spawn", "codex", "--name", "st-ns", "SLOW:0.8"],
             extra_env=ns_env,
             check=True,
         )
@@ -834,9 +1059,9 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertEqual(json.loads(st_ns.stdout)["raw_error"], "ENOTSUP")
         self.run_cli(["cancel", "st-ns"], check=True)
 
-    def test_async_permission_allow_async_and_cancel_while_paused(self) -> None:
+    def test_async_permission_allow_default_and_cancel_while_paused(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "claude", "--name", "aperm", "PERM_EDIT"],
+            ["spawn", "claude", "--name", "aperm", "PERM_EDIT"],
             check=True,
         )
         w = self.run_cli(["wait", "aperm", "--json"])
@@ -853,9 +1078,9 @@ class AsyncAndControlTests(SubagentTestBase):
             sort_keys=True,
             separators=(",", ":"),
         )
-        # allow --async returns running immediately, then wait gets the result.
+        # allow is async by default (returns running immediately), then wait gets the result.
         al = self.run_cli(
-            ["allow", "--async", "aperm", perm["request_id"], op_json, "--json"],
+            ["allow", "aperm", perm["request_id"], op_json, "--json"],
             check=True,
         )
         self.assertEqual(json.loads(al.stdout)["status"], "running")
@@ -864,48 +1089,53 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertIn("edit verdict=allowed", json.loads(w2.stdout)["response"])
 
         # Cancel while paused on permission cleanly cancels the turn.
-        self.run_cli(["send", "--async", "aperm", "PERM_EDIT"], check=True)
+        self.run_cli(["send", "aperm", "PERM_EDIT"], check=True)
         w3 = self.run_cli(["wait", "aperm", "--json"])
         self.assertEqual(w3.returncode, 3)
         c = self.run_cli(["cancel", "aperm", "--json"], check=True)
         self.assertTrue(json.loads(c.stdout)["cancelled"])
 
-    def test_sync_send_serializes_behind_async_and_timeout_preserves_active(self) -> None:
+    def test_wait_send_serializes_behind_active_and_timeout_preserves_active(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "claude", "--name", "ser", "SLOW:0.8"],
+            ["spawn", "claude", "--name", "ser", "SLOW:0.8"],
             check=True,
         )
-        # send --async fails fast with EBUSY.
-        busy_async = self.run_cli(["send", "--async", "ser", "too early"])
+        # async send (default) fails fast with EBUSY.
+        busy_async = self.run_cli(["send", "ser", "too early"])
         self.assertNotEqual(busy_async.returncode, 0)
         self.assertIn("busy", busy_async.stderr)
 
-        # sync send with short timeout expires before dispatch WITHOUT killing turn 1.
-        short_send = self.run_cli(["send", "ser", "--timeout", "0.15", "dropped"])
-        self.assertNotEqual(short_send.returncode, 0)
+        # send --wait --timeout expires with 124 WITHOUT killing turn 1.
+        short_send = self.run_cli(
+            ["send", "--wait", "--timeout", "0.15", "ser", "dropped"]
+        )
+        self.assertEqual(short_send.returncode, 124)
 
         # Turn 1 still completes cleanly!
         w1 = self.run_cli(["wait", "ser", "--json"], check=True)
         self.assertTrue(json.loads(w1.stdout)["ok"])
         self.assertIn("done:SLOW:0.8", json.loads(w1.stdout)["response"])
 
-        # Now sync send while another async turn is running serializes and completes both.
-        self.run_cli(["send", "--async", "ser", "SLOW:0.3"], check=True)
-        s_next = self.run_cli(["send", "ser", "--json", "queued next"], check=True)
+        # Now send --wait while another turn is running serializes and completes both.
+        self.run_cli(["send", "ser", "SLOW:0.3"], check=True)
+        s_next = self.run_cli(
+            ["send", "-w", "ser", "--json", "queued next"], check=True
+        )
         d_next = json.loads(s_next.stdout)
         self.assertTrue(d_next["ok"])
         self.assertEqual(d_next["turn"], 3)
         self.assertIn("reply:queued next", d_next["response"])
 
-        # rm removes session and turn state files.
+        # rm removes session, turn state, and event log files.
         self.run_cli(["rm", "ser"], check=True)
         self.assertEqual(list((self.state_dir / "turns").glob("*.json")), [])
+        self.assertEqual(list((self.state_dir / "events").glob("*.jsonl")), [])
 
     def test_session_load_replay_does_not_contaminate_response(self) -> None:
-        self.run_cli(["spawn", "claude", "--name", "rep", "turn1"], check=True)
+        self.run_cli(["spawn", "-w", "claude", "--name", "rep", "turn1"], check=True)
         self.run_cli(["stop", "rep"], check=True)
         r2 = self.run_cli(
-            ["send", "rep", "--json", "turn2"],
+            ["send", "-w", "rep", "--json", "turn2"],
             extra_env={"FAKE_REPLAY_ON_LOAD": "1"},
             check=True,
         )
@@ -915,7 +1145,7 @@ class AsyncAndControlTests(SubagentTestBase):
 
     def test_overlapping_permissions_queued_and_expiry_enforced(self) -> None:
         self.run_cli(
-            ["spawn", "--async", "claude", "--name", "ov", "PERM_OVERLAP"],
+            ["spawn", "claude", "--name", "ov", "PERM_OVERLAP"],
             check=True,
         )
         w1 = self.run_cli(["wait", "ov", "--json"])
@@ -925,7 +1155,7 @@ class AsyncAndControlTests(SubagentTestBase):
 
         # Mismatched approval must fail with EMISMATCH.
         bad = self.run_cli(
-            ["allow", "ov", p1["request_id"], '{"wrong":true}', "--json"]
+            ["allow", "-w", "ov", p1["request_id"], '{"wrong":true}', "--json"]
         )
         self.assertNotEqual(bad.returncode, 0)
         self.assertEqual(json.loads(bad.stdout)["raw_error"], "EMISMATCH")
@@ -939,21 +1169,20 @@ class AsyncAndControlTests(SubagentTestBase):
             sort_keys=True,
             separators=(",", ":"),
         )
-        # Approving p1 immediately surfaces queued p2 (exit code 3).
-        a1 = self.run_cli(["allow", "ov", p1["request_id"], op1, "--json"])
+        # Approving p1 with -w immediately surfaces queued p2 (exit code 3).
+        a1 = self.run_cli(["allow", "-w", "ov", p1["request_id"], op1, "--json"])
         self.assertEqual(a1.returncode, 3)
         p2 = json.loads(a1.stdout)["permission"]
         self.assertIn("b.py", p2["summary"])
 
-        # Denying p2 finishes the turn with a=allowed b=denied.
-        d2 = self.run_cli(["deny", "ov", "--json"], check=True)
+        # Denying p2 with -w finishes the turn with a=allowed b=denied.
+        d2 = self.run_cli(["deny", "-w", "ov", "--json"], check=True)
         self.assertIn("overlap a=allowed b=denied", json.loads(d2.stdout)["response"])
 
         # Permission timeout expires cleanly and cannot be approved afterward.
         r_exp = self.run_cli(
             [
                 "spawn",
-                "--async",
                 "claude",
                 "--name",
                 "exp",
@@ -969,10 +1198,10 @@ class AsyncAndControlTests(SubagentTestBase):
         w_exp = self.run_cli(["wait", "exp", "--json"], check=True)
         self.assertIn("edit verdict=denied", json.loads(w_exp.stdout)["response"])
 
-    def test_steer_failed_outcome_and_async_timeout_and_leaked_child(self) -> None:
+    def test_steer_failed_outcome_and_leaked_child(self) -> None:
         # Steer returning outcome="failed" reports ok=False and non-zero exit.
         self.run_cli(
-            ["spawn", "--async", "codex", "--name", "stf", "SLOW:1.0"],
+            ["spawn", "codex", "--name", "stf", "SLOW:1.0"],
             extra_env={"FAKE_STEER_OUTCOME": "failed"},
             check=True,
         )
@@ -985,29 +1214,10 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertFalse(json.loads(st.stdout)["ok"])
         self.run_cli(["cancel", "stf"], check=True)
 
-        # Async --timeout terminates/cancels background turn and reports ETIMEDOUT.
-        self.run_cli(
-            [
-                "spawn",
-                "--async",
-                "claude",
-                "--name",
-                "ato",
-                "--timeout",
-                "0.3",
-                "SLOW:5.0",
-            ],
-            check=True,
-        )
-        w_ato = self.run_cli(["wait", "ato", "--json"])
-        self.assertNotEqual(w_ato.returncode, 0)
-        d_ato = json.loads(w_ato.stdout)
-        self.assertEqual(d_ato["raw_error"], "ETIMEDOUT")
-
         # Adapter exiting while a descendant holds stdout open fails promptly.
         t0 = time.monotonic()
         r_leak = self.run_cli(
-            ["spawn", "claude", "--name", "leak", "--json", "LEAK_CHILD"],
+            ["spawn", "-w", "claude", "--name", "leak", "--json", "LEAK_CHILD"],
             timeout=10.0,
         )
         elapsed = time.monotonic() - t0
@@ -1015,14 +1225,16 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertLess(elapsed, 6.0)
 
     def test_queued_send_reloads_updated_model(self) -> None:
-        self.run_cli(["spawn", "claude", "--name", "qm", "init"], check=True)
+        self.run_cli(["spawn", "-w", "claude", "--name", "qm", "init"], check=True)
         self.run_cli(
-            ["send", "--async", "qm", "--model", "sonnet", "SLOW:0.6"],
+            ["send", "qm", "--model", "sonnet", "SLOW:0.6"],
             check=True,
         )
-        # Concurrent sync send without --model waits behind turn 2 and must
+        # Concurrent send --wait without --model waits behind turn 2 and must
         # inherit model=sonnet saved by turn 2.
-        r3 = self.run_cli(["send", "qm", "--json", "after sonnet"], check=True)
+        r3 = self.run_cli(
+            ["send", "-w", "qm", "--json", "after sonnet"], check=True
+        )
         d3 = json.loads(r3.stdout)
         self.assertEqual(d3["model"], "sonnet")
 

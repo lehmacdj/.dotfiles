@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -160,6 +160,7 @@ class SessionRecord:
     parent: str | None = None
     model_name: str | None = None
     mode: str | None = None
+    capabilities: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionRecord":
@@ -211,6 +212,7 @@ def base_state_dir() -> Path:
             resolved / "locks",
             resolved / "pending",
             resolved / "turns",
+            resolved / "events",
         ):
             sub.mkdir(parents=True, exist_ok=True)
             try:
@@ -295,6 +297,48 @@ def turn_lock_path(session_key: str) -> Path:
 
 def turn_state_path(session_key: str) -> Path:
     return base_state_dir() / "turns" / f"{session_key}.json"
+
+
+def events_path(session_key: str) -> Path:
+    return base_state_dir() / "events" / f"{session_key}.jsonl"
+
+
+def _last_event_seq(session_key: str) -> int:
+    path = events_path(session_key)
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size == 0:
+                return 0
+            fh.seek(max(0, size - 8192))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and isinstance(obj.get("seq"), int):
+                return obj["seq"]
+        except ValueError:
+            continue
+    return 0
+
+
+def append_event_line(session_key: str, event: dict[str, Any]) -> None:
+    path = events_path(session_key)
+    line = (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def providers_cache_path() -> Path:
@@ -545,6 +589,11 @@ def turn_result(
     turn_id: str | None = None,
     last_activity: str | None = None,
     permission: dict[str, Any] | None = None,
+    usage: dict[str, int] | None = None,
+    cost: dict[str, Any] | None = None,
+    context: dict[str, int] | None = None,
+    tool_calls: int | None = None,
+    files_touched: list[str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "ok": ok,
@@ -570,7 +619,166 @@ def turn_result(
         out["last_activity"] = last_activity
     if permission is not None:
         out["permission"] = permission
+    if usage is not None:
+        out["usage"] = usage
+    if cost is not None:
+        out["cost"] = cost
+    if context is not None:
+        out["context"] = context
+    if tool_calls is not None:
+        out["tool_calls"] = tool_calls
+    if files_touched is not None:
+        out["files_touched"] = list(files_touched)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Ground-truth capability probing and telemetry normalization
+# ---------------------------------------------------------------------------
+
+
+def probe_host_tcc() -> dict[str, bool] | None:
+    """Non-prompting macOS TCC preflight checks for the current process."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+
+    result: dict[str, bool] = {}
+    try:
+        app_svc = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/"
+            "ApplicationServices"
+        )
+        app_svc.AXIsProcessTrusted.restype = ctypes.c_bool
+        result["accessibility"] = bool(app_svc.AXIsProcessTrusted())
+    except OSError:
+        pass
+    try:
+        cg = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        result["screen_recording"] = bool(cg.CGPreflightScreenCaptureAccess())
+    except OSError:
+        pass
+    return result or None
+
+
+def configured_mcp_servers(provider: str) -> list[str]:
+    """Return MCP server names configured in the provider's native user config."""
+    home = Path.home()
+    try:
+        if provider == "claude":
+            data = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            if isinstance(servers, dict):
+                return sorted(str(k) for k in servers)
+        elif provider == "agy":
+            path = home / ".gemini" / "config" / "mcp_config.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            if isinstance(servers, dict):
+                return sorted(str(k) for k in servers)
+        elif provider == "codex":
+            import tomllib
+
+            path = home / ".codex" / "config.toml"
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            servers = data.get("mcp_servers") if isinstance(data, dict) else None
+            if isinstance(servers, dict):
+                return sorted(str(k) for k in servers)
+    except (OSError, ValueError, ImportError):
+        pass
+    return []
+
+
+def normalize_usage(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    mapping = (
+        ("inputTokens", "input_tokens"),
+        ("input_tokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("cachedReadTokens", "cached_read_tokens"),
+        ("cachedInputTokens", "cached_read_tokens"),
+        ("cached_read_tokens", "cached_read_tokens"),
+        ("cachedWriteTokens", "cached_write_tokens"),
+        ("cached_write_tokens", "cached_write_tokens"),
+        ("thoughtTokens", "thought_tokens"),
+        ("reasoningOutputTokens", "thought_tokens"),
+        ("thought_tokens", "thought_tokens"),
+        ("totalTokens", "total_tokens"),
+        ("total_tokens", "total_tokens"),
+    )
+    out: dict[str, int] = {}
+    for src, dst in mapping:
+        val = raw.get(src)
+        if (
+            dst not in out
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        ):
+            out[dst] = int(val)
+    return out or None
+
+
+def normalize_cost(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    amount = raw.get("amount")
+    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+        return {
+            "amount": round(float(amount), 8),
+            "currency": str(raw.get("currency") or "USD"),
+        }
+    return None
+
+
+FILE_MUTATING_TOOL_KINDS = {"edit", "delete", "move"}
+FILE_MUTATING_TOOL_NAMES = {
+    "edit",
+    "write",
+    "multiedit",
+    "notebookedit",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+    "edit_file",
+    "write_file",
+}
+
+
+def extract_touched_files(tc: dict[str, Any]) -> list[str]:
+    kind = str(tc.get("kind") or "").lower()
+    name = str(tc.get("name") or "").lower()
+    if (
+        kind not in FILE_MUTATING_TOOL_KINDS
+        and name not in FILE_MUTATING_TOOL_NAMES
+    ):
+        return []
+    paths: list[str] = []
+    for loc in tc.get("locations") or []:
+        if isinstance(loc, dict) and loc.get("path"):
+            p = str(loc["path"])
+            if p not in paths:
+                paths.append(p)
+    raw_input = tc.get("rawInput")
+    if isinstance(raw_input, dict):
+        by_key = {str(k).lower(): v for k, v in raw_input.items()}
+        for key in (
+            "file_path",
+            "target_file",
+            "targetfile",
+            "absolutepath",
+            "notebook_path",
+            "path",
+        ):
+            val = by_key.get(key)
+            if isinstance(val, str) and val and val not in paths:
+                paths.append(val)
+    return paths
 
 
 # ---------------------------------------------------------------------------
@@ -641,32 +849,6 @@ def worker_state(
         session_key, holding_send_lock=holding_send_lock
     )
     return status, pid
-
-
-class SendTimeout(SubagentError):
-    """The send exhausted its time budget."""
-
-
-@contextmanager
-def send_timeout(seconds: float | None) -> Iterator[None]:
-    if seconds is None:
-        yield
-        return
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise SubagentError("--timeout must be a positive finite number of seconds")
-
-    def expired(_signum: int, _frame: Any) -> None:
-        raise SendTimeout(f"send timed out after {seconds:g}s", "ETIMEDOUT")
-
-    # A CLI invocation owns its timer. It covers blocking flock, adapter
-    # startup, reconnects and socket reads with one elapsed-time budget.
-    previous = signal.signal(signal.SIGALRM, expired)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, seconds)
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 @contextmanager
@@ -1156,8 +1338,10 @@ def _provider_config_fingerprint() -> dict[str, Any]:
 
     config_files = [
         Path.home() / ".claude" / "settings.json",
+        Path.home() / ".claude.json",
         Path.home() / ".codex" / "config.toml",
         Path.home() / ".gemini" / "antigravity-cli" / "settings.json",
+        Path.home() / ".gemini" / "config" / "mcp_config.json",
     ]
     mtimes: dict[str, list[Any] | None] = {}
     for path in config_files:
@@ -1305,6 +1489,24 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
             )
             or spec.prompt_steering
         )
+        raw_info = init_body.get("agentInfo")
+        agent_info = (
+            {
+                k: str(raw_info[k])
+                for k in ("name", "title", "version")
+                if raw_info.get(k)
+            }
+            if isinstance(raw_info, dict)
+            else None
+        ) or None
+        raw_acaps = init_body.get("agentCapabilities")
+        agent_caps = raw_acaps if isinstance(raw_acaps, dict) else {}
+        prompt_caps = agent_caps.get("promptCapabilities")
+        prompt_caps = prompt_caps if isinstance(prompt_caps, dict) else None
+        mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get(
+            "mcp_capabilities"
+        )
+        mcp_caps = mcp_caps if isinstance(mcp_caps, dict) else None
 
         new_res = rpc(2, "session/new", {"cwd": cwd, "mcpServers": []})
         if "error" in new_res:
@@ -1319,8 +1521,12 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
             config_opts, body.get("models")
         )
         modes_list: list[dict[str, str]] = []
+        default_mode: str | None = None
         modes_obj = body.get("modes")
         if isinstance(modes_obj, dict):
+            cur_mode = modes_obj.get("currentModeId")
+            if isinstance(cur_mode, str) and cur_mode:
+                default_mode = cur_mode
             for m in modes_obj.get("availableModes") or []:
                 if isinstance(m, dict) and m.get("id"):
                     modes_list.append(
@@ -1329,6 +1535,29 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
                             "name": str(m.get("name") or m["id"]),
                         }
                     )
+        for opt in config_opts:
+            if opt.get("category") == "mode":
+                cur_mode = opt.get("currentValue")
+                if isinstance(cur_mode, str) and cur_mode:
+                    default_mode = cur_mode
+                break
+        if spec.preferred_modes:
+            avail_ids = [m["id"] for m in modes_list]
+            for cand in spec.preferred_modes:
+                if not avail_ids or cand in avail_ids:
+                    default_mode = cand
+                    break
+        caps: dict[str, Any] = {
+            "steering": steering,
+            "default_mode": default_mode,
+            "configured_mcp_servers": configured_mcp_servers(provider),
+        }
+        if agent_info:
+            caps["agent_info"] = agent_info
+        if prompt_caps:
+            caps["prompt_capabilities"] = prompt_caps
+        if mcp_caps:
+            caps["mcp_capabilities"] = mcp_caps
         return {
             "provider": provider,
             "installed": True,
@@ -1336,9 +1565,11 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
             "default_model": model_val,
             "default_model_name": model_name,
             "default_effort": effort_val,
+            "default_mode": default_mode,
             "models": models,
             "modes": modes_list,
             "steering": steering,
+            "capabilities": caps,
         }
     except (SubagentError, OSError) as exc:
         msg = exc.message if isinstance(exc, SubagentError) else str(exc)
@@ -1363,6 +1594,26 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
             terminate_process_group(proc)
 
 
+def _attach_live_capabilities(
+    catalog: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    host_tcc = probe_host_tcc()
+    out: dict[str, dict[str, Any]] = {}
+    for p, info in catalog.items():
+        entry = dict(info)
+        if entry.get("installed") and not entry.get("error"):
+            caps = dict(entry.get("capabilities") or {})
+            caps.setdefault("steering", bool(entry.get("steering")))
+            if entry.get("default_mode") is not None:
+                caps.setdefault("default_mode", entry.get("default_mode"))
+            caps["configured_mcp_servers"] = configured_mcp_servers(p)
+            if host_tcc is not None:
+                caps["host_tcc"] = dict(host_tcc)
+            entry["capabilities"] = caps
+        out[p] = entry
+    return out
+
+
 def load_provider_catalog(*, refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Return per-provider metadata, using a fingerprinted cache unless stale."""
     fp = _provider_config_fingerprint()
@@ -1378,7 +1629,7 @@ def load_provider_catalog(*, refresh: bool = False) -> dict[str, dict[str, Any]]
                 < DEFAULT_PROVIDERS_CACHE_TTL
                 and isinstance(cached.get("providers"), dict)
             ):
-                return cached["providers"]
+                return _attach_live_capabilities(cached["providers"])
         except (OSError, ValueError):
             pass
 
@@ -1421,7 +1672,7 @@ def load_provider_catalog(*, refresh: bool = False) -> dict[str, dict[str, Any]]
             )
         except OSError:
             pass
-    return ordered
+    return _attach_live_capabilities(ordered)
 
 
 def resolve_spawn_target(
@@ -1601,6 +1852,9 @@ class AcpDriver:
         self._applied_model: str | None = None
         self._applied_effort: str | None = None
         self._mode_conflict = False
+        self._agent_info: dict[str, str] | None = None
+        self._prompt_capabilities: dict[str, Any] | None = None
+        self._mcp_capabilities: dict[str, Any] | None = None
 
     def next_id(self) -> int:
         self._req_id += 1
@@ -1623,6 +1877,9 @@ class AcpDriver:
         self._applied_model = None
         self._applied_effort = None
         self._mode_conflict = False
+        self._agent_info = None
+        self._prompt_capabilities = None
+        self._mcp_capabilities = None
 
         cmd, extra_env = resolve_acp_command(
             self.provider, allow_background_refresh=False
@@ -1818,6 +2075,40 @@ class AcpDriver:
             self.steering_mode = "prompt"
         else:
             self.steering_mode = None
+        raw_info = result.get("agentInfo")
+        if isinstance(raw_info, dict):
+            info = {
+                k: str(raw_info[k])
+                for k in ("name", "title", "version")
+                if raw_info.get(k)
+            }
+            self._agent_info = info or None
+        raw_acaps = result.get("agentCapabilities")
+        if isinstance(raw_acaps, dict):
+            pc = raw_acaps.get("promptCapabilities")
+            self._prompt_capabilities = dict(pc) if isinstance(pc, dict) else None
+            mc = raw_acaps.get("mcpCapabilities") or raw_acaps.get(
+                "mcp_capabilities"
+            )
+            self._mcp_capabilities = dict(mc) if isinstance(mc, dict) else None
+
+    def capabilities_summary(
+        self, host_tcc: dict[str, bool] | None = None
+    ) -> dict[str, Any]:
+        caps: dict[str, Any] = {
+            "steering": self.supports_steering,
+            "mode": self._current_mode,
+            "configured_mcp_servers": configured_mcp_servers(self.provider),
+        }
+        if self._agent_info:
+            caps["agent_info"] = dict(self._agent_info)
+        if self._prompt_capabilities:
+            caps["prompt_capabilities"] = dict(self._prompt_capabilities)
+        if self._mcp_capabilities:
+            caps["mcp_capabilities"] = dict(self._mcp_capabilities)
+        if host_tcc is not None:
+            caps["host_tcc"] = dict(host_tcc)
+        return caps
 
     def capture_session_state(self, result: dict[str, Any]) -> None:
         opts = result.get("configOptions")
@@ -2012,6 +2303,11 @@ class TurnState:
     notices: list[str]
     permission: dict[str, Any] | None
     turn_id: str = ""
+    usage: dict[str, int] | None = None
+    cost: dict[str, Any] | None = None
+    context: dict[str, int] | None = None
+    tool_calls: int = 0
+    files_touched: list[str] = field(default_factory=list)
 
     def to_turn_result(self) -> dict[str, Any]:
         return turn_result(
@@ -2032,6 +2328,11 @@ class TurnState:
             turn_id=self.turn_id or None,
             last_activity=self.last_activity,
             permission=self.permission,
+            usage=self.usage,
+            cost=self.cost,
+            context=self.context,
+            tool_calls=self.tool_calls,
+            files_touched=self.files_touched,
         )
 
     def to_disk_dict(self) -> dict[str, Any]:
@@ -2073,15 +2374,17 @@ class WorkerServer:
             on_child_pid=publish_pids,
         )
         self.last_active = time.monotonic()
+        self.host_tcc = probe_host_tcc()
+        self.event_seq = _last_event_seq(session_key)
+        self._last_event_type: str | None = None
+        self._pending_msg_chunks: list[str] = []
         self.active_turn: TurnState | None = None
         self.last_turn: TurnState | None = None
+        self.completed_turns: dict[str, TurnState] = {}
         self.phase: str | None = None
         self.phase_req_id: int | None = None
         self.turn_args: dict[str, Any] = {}
         self.turn_start_mono: float = 0.0
-        self.turn_deadline: float | None = None
-        self._timeout_cancel_sent = False
-        self._timeout_kill_deadline: float | None = None
         self._cancel_requested = False
         self._denied_in_turn = False
         self._permission_abandoned = False
@@ -2097,6 +2400,7 @@ class WorkerServer:
         self.chunks: list[str] = []
         self.saw_tool_between_chunks = False
         self.tool_index: dict[str, int] = {}
+        self.seen_tool_call_ids: set[str] = set()
         self._resume_params: dict[str, Any] | None = None
         self._setup_target_mode: str | None = None
         self._setup_target_model: str | None = None
@@ -2106,6 +2410,8 @@ class WorkerServer:
         saved = load_turn_state(session_key)
         if saved and saved.get("status") not in ("running", "needs_permission"):
             self.last_turn = self._turn_from_dict(saved)
+            if self.last_turn.turn_id:
+                self.completed_turns[self.last_turn.turn_id] = self.last_turn
 
     @staticmethod
     def _turn_from_dict(data: dict[str, Any]) -> TurnState:
@@ -2133,7 +2439,37 @@ class WorkerServer:
             notices=list(data.get("notices") or []),
             permission=data.get("permission"),
             turn_id=str(data.get("turn_id") or ""),
+            usage=data.get("usage") if isinstance(data.get("usage"), dict) else None,
+            cost=data.get("cost") if isinstance(data.get("cost"), dict) else None,
+            context=data.get("context") if isinstance(data.get("context"), dict) else None,
+            tool_calls=int(data.get("tool_calls") or 0),
+            files_touched=list(data.get("files_touched") or []),
         )
+
+    def _emit_event(self, event_type: str, **payload: Any) -> None:
+        self.event_seq += 1
+        self._last_event_type = event_type
+        turn_obj = self.active_turn or self.last_turn
+        ev: dict[str, Any] = {
+            "seq": self.event_seq,
+            "ts": now_iso(),
+            "session": self.session_key,
+            "turn": turn_obj.turn if turn_obj is not None else 0,
+            "turn_id": turn_obj.turn_id if turn_obj is not None else "",
+            "type": event_type,
+        }
+        for key, value in payload.items():
+            if value is not None:
+                ev[key] = value
+        append_event_line(self.session_key, ev)
+
+    def _flush_message_delta(self) -> None:
+        if not self._pending_msg_chunks:
+            return
+        text = "".join(self._pending_msg_chunks)
+        self._pending_msg_chunks.clear()
+        if text:
+            self._emit_event("message_delta", text=text)
 
     def _socket_replaced(self) -> bool:
         try:
@@ -2186,6 +2522,7 @@ class WorkerServer:
             record.effort = eff_effort
         if self.driver._current_mode is not None:
             record.mode = self.driver._current_mode
+        record.capabilities = self.driver.capabilities_summary(self.host_tcc)
         if increment_turns:
             record.turns += 1
         record.updated_at = now_iso()
@@ -2286,6 +2623,7 @@ class WorkerServer:
         if not force and (now - self.last_flush_mono) < ACTIVITY_FLUSH_INTERVAL:
             return
         if self.active_turn is not None:
+            self._flush_message_delta()
             self.active_turn.duration_seconds = round(
                 now - self.turn_start_mono, 2
             )
@@ -2385,6 +2723,7 @@ class WorkerServer:
             "effort": self.driver._current_effort or self.driver.effort,
             "mode": self.driver._current_mode,
             "supports_steering": self.driver.supports_steering,
+            "capabilities": self.driver.capabilities_summary(self.host_tcc),
             "turn": turn_dict,
         }
 
@@ -2401,38 +2740,27 @@ class WorkerServer:
         self._cancel_requested = False
         self._denied_in_turn = False
         self._permission_abandoned = False
-        self._timeout_cancel_sent = False
-        self._timeout_kill_deadline = None
         self._mode_attempted_this_turn = False
         self.pending_perm = None
         self.pending_perm_queue.clear()
         self.chunks = []
+        self._pending_msg_chunks = []
+        self._last_event_type = None
         self.saw_tool_between_chunks = False
         self.tool_index = {}
+        self.seen_tool_call_ids = set()
 
         perm_timeout = seconds_setting(
             req.get("permission_timeout"),
             "SUBAGENT_PERMISSION_TIMEOUT",
             DEFAULT_PERMISSION_TIMEOUT,
         )
-        turn_timeout_raw = req.get("turn_timeout")
-        if (
-            isinstance(turn_timeout_raw, (int, float))
-            and math.isfinite(turn_timeout_raw)
-            and turn_timeout_raw > 0
-        ):
-            self.turn_deadline = self.turn_start_mono + float(turn_timeout_raw)
-            turn_timeout_val: float | None = float(turn_timeout_raw)
-        else:
-            self.turn_deadline = None
-            turn_timeout_val = None
 
         self.turn_args = {
             "prompt": prompt,
             "model": req_model,
             "effort": req_effort,
             "permission_timeout": perm_timeout,
-            "turn_timeout": turn_timeout_val,
         }
 
         stamp = now_iso()
@@ -2464,6 +2792,16 @@ class WorkerServer:
             turn_id=secrets.token_hex(8),
         )
         self._record_activity("status", f"started turn {next_turn}")
+        self._emit_event(
+            "turn_start",
+            provider=self.provider,
+            model=self.active_turn.model,
+            model_name=self.active_turn.model_name,
+            effort=self.active_turn.effort,
+            mode=self.active_turn.mode,
+            prompt_summary=self.active_turn.prompt_summary,
+            capabilities=self.driver.capabilities_summary(self.host_tcc),
+        )
         self._flush_turn_state(force=True)
 
         try:
@@ -2588,6 +2926,15 @@ class WorkerServer:
         self._sync_session_record(increment_turns=False)
         self._sync_turn_metadata()
         self._record_activity("status", "prompt sent")
+        self._emit_event(
+            "status",
+            message="prompt sent",
+            model=self.active_turn.model,
+            model_name=self.active_turn.model_name,
+            effort=self.active_turn.effort,
+            mode=self.active_turn.mode,
+            capabilities=self.driver.capabilities_summary(self.host_tcc),
+        )
         self._flush_turn_state(force=True)
         self.phase = "prompt"
         self.phase_req_id = self.driver.send_rpc(
@@ -2623,10 +2970,18 @@ class WorkerServer:
             json.dumps(request, indent=2) + "\n", encoding="utf-8"
         )
         if self.active_turn is not None:
+            self._flush_message_delta()
             self.active_turn.status = "needs_permission"
             self.active_turn.permission = request
             self._record_activity(
                 "permission", f"waiting for permission: {request['summary']}"
+            )
+            self._emit_event(
+                "permission_request",
+                request_id=request["request_id"],
+                tool=request["tool"],
+                summary=request["summary"],
+                details=request["details"],
             )
             self._flush_turn_state(force=True)
 
@@ -2650,11 +3005,7 @@ class WorkerServer:
     def _activate_next_queued_permission(self) -> None:
         if self.pending_perm is not None or not self.pending_perm_queue:
             return
-        if (
-            self._permission_abandoned
-            or self._cancel_requested
-            or self._timeout_cancel_sent
-        ):
+        if self._permission_abandoned or self._cancel_requested:
             while self.pending_perm_queue:
                 perm = self.pending_perm_queue.pop(0)
                 self._denied_in_turn = True
@@ -2662,8 +3013,7 @@ class WorkerServer:
                     perm["rpc_id"],
                     perm["options"],
                     allow=False,
-                    cancel_direct=self._cancel_requested
-                    or self._timeout_cancel_sent,
+                    cancel_direct=self._cancel_requested,
                 )
             return
         next_perm = self.pending_perm_queue.pop(0)
@@ -2686,6 +3036,7 @@ class WorkerServer:
     ) -> None:
         if self.active_turn is None:
             return
+        self._flush_message_delta()
         self._cancel_all_pending_permissions()
         elapsed = round(time.monotonic() - self.turn_start_mono, 2)
         turn = self.active_turn
@@ -2712,17 +3063,34 @@ class WorkerServer:
         else:
             self._record_activity("status", f"failed: {error or 'error'}")
 
+        self._emit_event(
+            "turn_end",
+            ok=ok,
+            status=status,
+            stop_reason=stop_reason,
+            duration_seconds=elapsed,
+            tool_calls=turn.tool_calls,
+            files_touched=list(turn.files_touched),
+            usage=turn.usage,
+            cost=turn.cost,
+            context=turn.context,
+            error=error,
+            raw_error=raw_error,
+        )
+
         increment = ok or status == "incomplete"
         if self.driver.native_session_id or increment:
             self._sync_session_record(increment_turns=increment)
 
         self.last_turn = turn
+        if turn.turn_id:
+            self.completed_turns[turn.turn_id] = turn
+            while len(self.completed_turns) > 16:
+                oldest = next(iter(self.completed_turns))
+                del self.completed_turns[oldest]
         self.active_turn = None
         self.phase = None
         self.phase_req_id = None
-        self.turn_deadline = None
-        self._timeout_cancel_sent = False
-        self._timeout_kill_deadline = None
         self.last_active = time.monotonic()
 
         try:
@@ -2801,13 +3169,9 @@ class WorkerServer:
             )
             return
 
-        if (
-            self._permission_abandoned
-            or self._cancel_requested
-            or self._timeout_cancel_sent
-        ):
+        if self._permission_abandoned or self._cancel_requested:
             self._denied_in_turn = True
-            cancelling = self._cancel_requested or self._timeout_cancel_sent
+            cancelling = self._cancel_requested
             verdict = (
                 "denied (cancelled)"
                 if cancelling
@@ -2878,11 +3242,64 @@ class WorkerServer:
         if self.active_turn is None or self.phase != "prompt":
             return
 
+        if kind == "usage_update":
+            used = body.get("used")
+            size = body.get("size")
+            ctx: dict[str, int] | None = None
+            if (
+                isinstance(used, (int, float))
+                and not isinstance(used, bool)
+                and isinstance(size, (int, float))
+                and not isinstance(size, bool)
+            ):
+                ctx = {"used": int(used), "size": int(size)}
+                self.active_turn.context = ctx
+            cost = normalize_cost(body.get("cost"))
+            if cost is not None:
+                self.active_turn.cost = cost
+            meta = body.get("_meta") if isinstance(body.get("_meta"), dict) else {}
+            agy_meta = (
+                meta.get("antigravity")
+                if isinstance(meta.get("antigravity"), dict)
+                else {}
+            )
+            turn_usage = normalize_usage(
+                body.get("usage") or agy_meta.get("turnUsage")
+            )
+            if turn_usage is not None:
+                self.active_turn.usage = turn_usage
+            if ctx is not None or cost is not None or turn_usage is not None:
+                self._emit_event(
+                    "usage",
+                    context=ctx,
+                    cost=cost,
+                    usage=turn_usage,
+                )
+                self._flush_turn_state(force=False)
+            return
+
         if kind in ("tool_call", "tool_call_update"):
+            self._flush_message_delta()
             if self.chunks:
                 self.saw_tool_between_chunks = True
             tc_id = body.get("toolCallId")
+            tc_id_str = str(tc_id) if tc_id else None
             tc_status = body.get("status")
+            if kind == "tool_call":
+                if tc_id_str:
+                    if tc_id_str not in self.seen_tool_call_ids:
+                        self.seen_tool_call_ids.add(tc_id_str)
+                        self.active_turn.tool_calls += 1
+                else:
+                    self.active_turn.tool_calls += 1
+            elif tc_id_str and tc_id_str not in self.seen_tool_call_ids:
+                self.seen_tool_call_ids.add(tc_id_str)
+                self.active_turn.tool_calls += 1
+
+            for path in extract_touched_files(body):
+                if path not in self.active_turn.files_touched:
+                    self.active_turn.files_touched.append(path)
+
             has_desc = any(
                 body.get(k) for k in ("name", "title", "rawInput", "locations")
             )
@@ -2894,7 +3311,18 @@ class WorkerServer:
                 "tool",
                 summary,
                 status=str(tc_status) if tc_status else None,
-                tool_call_id=str(tc_id) if tc_id else None,
+                tool_call_id=tc_id_str,
+            )
+            self._emit_event(
+                kind,
+                tool_call_id=tc_id_str,
+                name=body.get("name"),
+                kind=body.get("kind"),
+                title=body.get("title"),
+                status=str(tc_status) if tc_status else None,
+                input=body.get("rawInput"),
+                locations=body.get("locations"),
+                summary=summary or None,
             )
             self._flush_turn_state(force=True)
             return
@@ -2903,6 +3331,8 @@ class WorkerServer:
             self._record_activity(
                 "thought", "thinking...", coalesce_kind=True
             )
+            if self._last_event_type != "thought":
+                self._emit_event("thought")
             self._flush_turn_state(force=False)
             return
 
@@ -2917,8 +3347,10 @@ class WorkerServer:
                     and not text.startswith("\n")
                 ):
                     self.chunks.append("\n\n")
+                    self._pending_msg_chunks.append("\n\n")
                 self.saw_tool_between_chunks = False
                 self.chunks.append(text)
+                self._pending_msg_chunks.append(text)
                 total_chars = sum(len(c) for c in self.chunks)
                 self._record_activity(
                     "message",
@@ -2929,6 +3361,7 @@ class WorkerServer:
             return
 
         if kind in ("plan", "plan_update"):
+            self._flush_message_delta()
             entries = body.get("entries") or []
             active_step = None
             for item in entries:
@@ -2937,6 +3370,7 @@ class WorkerServer:
                     break
             summary = f"plan: {active_step}" if active_step else "updated plan"
             self._record_activity("plan", summary)
+            self._emit_event("plan", entries=entries, summary=summary)
             self._flush_turn_state(force=True)
 
     def _handle_acp_message(self, obj: dict[str, Any]) -> None:
@@ -2993,7 +3427,9 @@ class WorkerServer:
         if mode == "prompt":
             # In prompt-handoff steering (agy), resolving the superseded
             # session/prompt confirms the new prompt took over the active turn.
+            self._flush_message_delta()
             self._record_activity("steer", f"steered: {summary}")
+            self._emit_event("steer", summary=summary, outcome="injected")
             self._flush_turn_state(force=True)
             self._queue_reply(
                 conn,
@@ -3037,7 +3473,9 @@ class WorkerServer:
                 },
             )
             return
+        self._flush_message_delta()
         self._record_activity("steer", f"steered: {summary}")
+        self._emit_event("steer", summary=summary, outcome=outcome)
         self._flush_turn_state(force=True)
         self._queue_reply(
             conn,
@@ -3196,18 +3634,25 @@ class WorkerServer:
             )
             return
 
-        stop_reason = (res.get("result") or {}).get("stopReason")
-        if self._timeout_cancel_sent:
-            budget = self.turn_args.get("turn_timeout")
-            self._finish_turn(
-                ok=False,
-                status="failed",
-                error=f"turn timed out after {budget:g}s",
-                raw_error="ETIMEDOUT",
-                stop_reason=stop_reason,
-                response=response,
-            )
-            return
+        result_body = res.get("result") or {}
+        meta = (
+            result_body.get("_meta")
+            if isinstance(result_body.get("_meta"), dict)
+            else {}
+        )
+        quota = (
+            meta.get("quota") if isinstance(meta.get("quota"), dict) else {}
+        )
+        prompt_usage = normalize_usage(
+            result_body.get("usage") or quota.get("token_count")
+        )
+        if prompt_usage is not None:
+            self.active_turn.usage = prompt_usage
+        prompt_cost = normalize_cost(result_body.get("cost"))
+        if prompt_cost is not None:
+            self.active_turn.cost = prompt_cost
+
+        stop_reason = result_body.get("stopReason")
 
         if stop_reason == "cancelled" and self._cancel_requested:
             self._finish_turn(
@@ -3376,6 +3821,11 @@ class WorkerServer:
 
         if op == "wait":
             want_turn_id = req.get("turn_id")
+            if want_turn_id and want_turn_id in self.completed_turns:
+                self._queue_reply(
+                    conn, self.completed_turns[want_turn_id].to_turn_result()
+                )
+                return
             if self.pending_perm is not None:
                 assert self.active_turn is not None
                 if not want_turn_id or self.active_turn.turn_id == want_turn_id:
@@ -3426,7 +3876,9 @@ class WorkerServer:
                 )
                 return
             self._cancel_requested = True
+            self._flush_message_delta()
             self._record_activity("cancel", "cancel requested")
+            self._emit_event("cancel", reason="requested")
             self._flush_turn_state(force=True)
             if self.phase == "prompt" and self.driver.native_session_id:
                 self.driver.send_notification(
@@ -3607,6 +4059,13 @@ class WorkerServer:
             self._record_activity(
                 "permission", f"permission {verdict}: {request['summary']}"
             )
+            self._emit_event(
+                "permission_decision",
+                request_id=request["request_id"],
+                tool=request["tool"],
+                summary=request["summary"],
+                decision=verdict,
+            )
             self._flush_turn_state(force=True)
             self._send_permission_outcome(
                 perm["rpc_id"], perm["options"], allow=allow
@@ -3762,6 +4221,13 @@ class WorkerServer:
                 self._record_activity(
                     "permission", f"permission timed out: {summary}"
                 )
+                self._emit_event(
+                    "permission_decision",
+                    request_id=perm["request"]["request_id"],
+                    tool=perm["request"]["tool"],
+                    summary=summary,
+                    decision="timed_out",
+                )
                 self._flush_turn_state(force=True)
             self._send_permission_outcome(
                 perm["rpc_id"], perm["options"], allow=False
@@ -3778,10 +4244,6 @@ class WorkerServer:
             wait = min(wait, max(0.0, remaining))
         if self.pending_perm is not None:
             wait = min(wait, max(0.0, self.pending_perm["deadline"] - now))
-        if self.turn_deadline is not None and not self._timeout_cancel_sent:
-            wait = min(wait, max(0.0, self.turn_deadline - now))
-        if self._timeout_kill_deadline is not None:
-            wait = min(wait, max(0.0, self._timeout_kill_deadline - now))
         for _, dl in self.reading_clients.values():
             wait = min(wait, max(0.0, dl - now))
         for _, dl in self.writing_clients.values():
@@ -3823,44 +4285,6 @@ class WorkerServer:
                     error=err.message,
                     raw_error=err.detail,
                 )
-
-        if (
-            self.active_turn is not None
-            and self.turn_deadline is not None
-            and not self._timeout_cancel_sent
-            and now >= self.turn_deadline
-        ):
-            self._timeout_cancel_sent = True
-            self._timeout_kill_deadline = now + CHILD_STOP_GRACE
-            if self.phase == "prompt" and self.driver.native_session_id:
-                self.driver.send_notification(
-                    "session/cancel",
-                    {"sessionId": self.driver.native_session_id},
-                )
-            self._cancel_all_pending_permissions()
-            if not (self.phase == "prompt" and self.driver.native_session_id):
-                budget = self.turn_args.get("turn_timeout")
-                self.driver.close()
-                self._finish_turn(
-                    ok=False,
-                    status="failed",
-                    error=f"turn timed out after {budget:g}s",
-                    raw_error="ETIMEDOUT",
-                )
-
-        if (
-            self.active_turn is not None
-            and self._timeout_kill_deadline is not None
-            and now >= self._timeout_kill_deadline
-        ):
-            budget = self.turn_args.get("turn_timeout")
-            self.driver.close()
-            self._finish_turn(
-                ok=False,
-                status="failed",
-                error=f"turn timed out after {budget:g}s (worker reset)",
-                raw_error="ETIMEDOUT",
-            )
 
         if self.active_turn is None and not self.writing_clients:
             if now - self.last_active >= self.idle_timeout:
@@ -4170,23 +4594,19 @@ def start_worker(
         )
 
     deadline = time.monotonic() + WORKER_START_TIMEOUT
-    try:
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                tail = read_log_tail(worker_log)
-                detail = f"exit={proc.returncode}"
-                if tail:
-                    detail = f"{detail}: {tail}"
-                raise SubagentError(
-                    f"failed to start {provider} background worker", detail
-                )
-            status, pid = worker_state(session_key)
-            if status != "stopped" and pid is not None:
-                return pid
-            time.sleep(0.05)
-    except SendTimeout:
-        terminate_process_group(proc)
-        raise
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = read_log_tail(worker_log)
+            detail = f"exit={proc.returncode}"
+            if tail:
+                detail = f"{detail}: {tail}"
+            raise SubagentError(
+                f"failed to start {provider} background worker", detail
+            )
+        status, pid = worker_state(session_key)
+        if status != "stopped" and pid is not None:
+            return pid
+        time.sleep(0.05)
 
     terminate_process_group(proc)
     tail = read_log_tail(worker_log)
@@ -4205,7 +4625,7 @@ def query_worker(
     payload: dict[str, Any],
     timeout: float | None = CLIENT_READ_TIMEOUT,
 ) -> dict[str, Any]:
-    """Send a non-destructive request (status/wait/cancel/steer) to a worker."""
+    """Send a short-lived request to a worker and return its JSON reply."""
     sock_file = socket_path(session_key)
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     if timeout is not None:
@@ -4215,9 +4635,6 @@ def query_worker(
     except OSError as exc:
         conn.close()
         raise ConnectFailed(exc.errno, exc.strerror, str(sock_file)) from exc
-    except SendTimeout:
-        conn.close()
-        raise
     try:
         send_json_line(conn, payload)
         resp = recv_json_line(conn)
@@ -4234,23 +4651,19 @@ def query_worker(
         conn.close()
 
 
-def run_turn_on_worker(
+def dispatch_turn_on_worker(
     session_key: str,
-    worker_pid: int | None,
     prompt: str,
     model: str | None,
     effort: str | None,
-    timeout: float | None,
     permission_timeout: float | None = None,
-    async_mode: bool = False,
-    turn_timeout: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "op": "turn-v3",
         "prompt": prompt,
         "model": model,
         "effort": effort,
-        "wait": not async_mode,
+        "wait": False,
         # Resolved here: a warm worker's environment may be stale.
         "permission_timeout": seconds_setting(
             permission_timeout,
@@ -4258,21 +4671,7 @@ def run_turn_on_worker(
             DEFAULT_PERMISSION_TIMEOUT,
         ),
     }
-    if turn_timeout is not None:
-        payload["turn_timeout"] = turn_timeout
-
-    if async_mode:
-        result = request_worker(
-            session_key,
-            worker_pid,
-            payload,
-            CLIENT_READ_TIMEOUT,
-            kill_on_abort=False,
-        )
-    else:
-        result = request_worker(
-            session_key, worker_pid, payload, timeout, kill_on_abort=True
-        )
+    result = query_worker(session_key, payload, timeout=CLIENT_READ_TIMEOUT)
 
     # An older, already-running worker rejects this opcode before dispatch.
     # Stopping it can interrupt descendants, so leave that decision visible.
@@ -4285,82 +4684,6 @@ def run_turn_on_worker(
             f"run 'subagent stop {session_key}' and repeat the command"
         )
     return result
-
-
-def request_worker(
-    session_key: str,
-    worker_pid: int | None,
-    payload: dict[str, Any],
-    timeout: float | None,
-    *,
-    kill_on_abort: bool = True,
-) -> dict[str, Any]:
-    """Send one request and wait for the turn's outcome (or its next pause)."""
-    sock_file = socket_path(session_key)
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    if timeout is not None:
-        conn.settimeout(timeout)
-
-    try:
-        conn.connect(str(sock_file))
-    except OSError as exc:
-        conn.close()
-        raise ConnectFailed(exc.errno, exc.strerror, str(sock_file)) from exc
-    except SendTimeout:
-        conn.close()
-        raise
-
-    prev_int = signal.getsignal(signal.SIGINT)
-    prev_term = signal.getsignal(signal.SIGTERM)
-    interrupted = False
-
-    def handle_cancel(_signum: int, _frame: Any) -> None:
-        nonlocal interrupted
-        interrupted = True
-        if kill_on_abort:
-            kill_worker_hard(session_key, worker_pid)
-        raise KeyboardInterrupt
-
-    if kill_on_abort:
-        signal.signal(signal.SIGINT, handle_cancel)
-        signal.signal(signal.SIGTERM, handle_cancel)
-    try:
-        send_json_line(conn, payload)
-        resp = recv_json_line(conn)
-        if resp is None:
-            raise SubagentError(
-                "subagent worker stopped or closed before replying", "EOF"
-            )
-        return resp
-    except SendTimeout as exc:
-        if kill_on_abort:
-            # Only the caller that dispatched this turn can cancel its worker.
-            kill_worker_hard(session_key, worker_pid)
-            raise SubagentError(
-                f"{exc.message} (worker terminated)", exc.detail
-            ) from exc
-        raise
-    except socket.timeout as exc:
-        if kill_on_abort:
-            kill_worker_hard(session_key, worker_pid)
-            raise SubagentError(
-                f"subagent timed out after {timeout:g}s (worker terminated)",
-                "ETIMEDOUT",
-            ) from exc
-        raise SubagentError(
-            f"timed out talking to worker after {timeout:g}s", "ETIMEDOUT"
-        ) from exc
-    except KeyboardInterrupt as exc:
-        if interrupted:
-            raise SubagentError(
-                "subagent interrupted (worker terminated)", "SIGINT/TERM"
-            ) from exc
-        raise
-    finally:
-        conn.close()
-        if kill_on_abort:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
 
 
 # ---------------------------------------------------------------------------
@@ -4446,6 +4769,16 @@ def build_turn_json_payload(
     }
     if result.get("last_activity"):
         payload["last_activity"] = result["last_activity"]
+    if result.get("usage") is not None:
+        payload["usage"] = result["usage"]
+    if result.get("cost") is not None:
+        payload["cost"] = result["cost"]
+    if result.get("context") is not None:
+        payload["context"] = result["context"]
+    if result.get("tool_calls") is not None:
+        payload["tool_calls"] = result["tool_calls"]
+    if result.get("files_touched") is not None:
+        payload["files_touched"] = result["files_touched"]
     if needs_permission and record is not None and isinstance(permission, dict):
         payload["allow_command"] = allow_command(record.id, permission)
         payload["deny_command"] = f"subagent deny {record.id}"
@@ -4562,23 +4895,43 @@ def keep_turn(result: dict[str, Any]) -> bool:
     )
 
 
+def require_wait_for_timeout(
+    timeout: float | None, wait: bool, flag_name: str = "--wait"
+) -> float | None:
+    validated = validate_timeout_arg(timeout)
+    if validated is not None and not wait:
+        raise SubagentError(
+            f"--timeout requires {flag_name} "
+            "(timeouts only bound waiting and never kill workers)",
+            "EINVAL",
+        )
+    return validated
+
+
+def _cleanup_failed_spawn(session_key: str, *, force: bool = False) -> None:
+    stop_worker(session_key, holding_send_lock=True)
+    saved = load_session(session_key)
+    if force or saved is None or not saved.session_id:
+        session_path(session_key).unlink(missing_ok=True)
+        turn_state_path(session_key).unlink(missing_ok=True)
+        events_path(session_key).unlink(missing_ok=True)
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     prompt = read_prompt(args.prompt, args.prompt_file)
     provider, model = resolve_spawn_target(args.provider, args.model)
     cwd = resolve_cwd(args.cwd)
-    validate_timeout_arg(args.timeout)
+    wait = bool(args.wait)
+    timeout = require_wait_for_timeout(args.timeout, wait)
     idle_timeout = (
         args.idle_timeout
         if args.idle_timeout is not None
         else default_idle_timeout()
     )
-    async_mode = bool(args.async_mode)
 
     # Adapter installation can take minutes. Do it outside the registry lock.
     resolve_acp_command(provider)
     with ExitStack() as turn:
-        # Publish a ready worker before dispatch. The registry lock covers
-        # name/ID reservation; for sync turns send.lock lasts through turn 1.
         with exclusive_lock(base_state_dir() / "locks" / "registry.lock"):
             session_key = generate_id(provider)
             for existing in load_all_sessions():
@@ -4605,7 +4958,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 updated_at=stamp,
                 parent=os.environ.get(PARENT_ENV) or None,
             )
-            worker_pid = start_worker(
+            start_worker(
                 session_key=session_key,
                 provider=provider,
                 cwd=cwd,
@@ -4620,73 +4973,86 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 stop_worker(session_key, holding_send_lock=True)
                 raise
         try:
-            result = run_turn_on_worker(
+            result = dispatch_turn_on_worker(
                 session_key=session_key,
-                worker_pid=worker_pid,
                 prompt=prompt,
                 model=model,
                 effort=args.effort,
-                timeout=None if async_mode else args.timeout,
                 permission_timeout=args.permission_timeout,
-                async_mode=async_mode,
-                turn_timeout=args.timeout if async_mode else None,
             )
-            if async_mode:
-                record = load_session(session_key) or record
-            elif keep_turn(result):
-                if not result.get("session_id"):
-                    raise SubagentError("provider returned no native session ID")
-                record = load_session(session_key) or record
-            else:
-                stop_worker(session_key, holding_send_lock=True)
-                session_path(session_key).unlink(missing_ok=True)
-                turn_state_path(session_key).unlink(missing_ok=True)
-                record = None
-        except BaseException as exc:
-            stop_worker(session_key, holding_send_lock=True)
-            saved = load_session(session_key)
-            if saved is None or not saved.session_id:
-                session_path(session_key).unlink(missing_ok=True)
-                turn_state_path(session_key).unlink(missing_ok=True)
-            elif isinstance(exc, SubagentError):
-                raise SubagentError(
-                    f"{exc.message}; saved resumable session {session_key}",
-                    exc.detail,
-                ) from exc
+        except BaseException:
+            _cleanup_failed_spawn(session_key)
             raise
+        record = load_session(session_key) or record
 
-    return emit_turn_output(
-        record=record,
-        provider=provider,
-        cwd=cwd,
-        result=result,
+    if result.get("status") != "running":
+        if not keep_turn(result):
+            _cleanup_failed_spawn(session_key, force=True)
+            return emit_turn_output(
+                record=None,
+                provider=provider,
+                cwd=cwd,
+                result=result,
+                as_json=args.json,
+            )
+        return emit_turn_output(
+            record=record,
+            provider=provider,
+            cwd=cwd,
+            result=result,
+            as_json=args.json,
+        )
+
+    if not wait:
+        return emit_turn_output(
+            record=record,
+            provider=provider,
+            cwd=cwd,
+            result=result,
+            as_json=args.json,
+        )
+
+    expected = (
+        {record.id: str(result["turn_id"])} if result.get("turn_id") else None
+    )
+    return _wait_for_sessions(
+        [record],
+        wait_any=False,
+        timeout=timeout,
         as_json=args.json,
+        expected_turn_ids=expected,
+        cleanup_failed_spawn=True,
     )
 
 
 def cmd_send(args: argparse.Namespace) -> int:
     initial = resolve_session(args.id)
     prompt = read_prompt(args.prompt, args.prompt_file)
-    validate_timeout_arg(args.timeout)
+    wait = bool(args.wait)
+    timeout = require_wait_for_timeout(args.timeout, wait)
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
     idle_timeout = (
         args.idle_timeout
         if args.idle_timeout is not None
         else default_idle_timeout()
     )
-    async_mode = bool(args.async_mode)
 
-    with ExitStack() as locks:
-        with send_timeout(None if async_mode else args.timeout):
-            locks.enter_context(exclusive_lock(send_lock_path(initial.id)))
-            record = load_session(initial.id)
-            if record is None:
+    record: SessionRecord
+    result: dict[str, Any]
+
+    while True:
+        busy_record: SessionRecord | None = None
+        with exclusive_lock(send_lock_path(initial.id)):
+            loaded = load_session(initial.id)
+            if loaded is None:
                 raise SubagentError(f"session {initial.id!r} was removed")
+            record = loaded
             if not os.path.isdir(record.cwd):
                 raise SubagentError(
                     f"saved working directory no longer exists: {record.cwd}"
                 )
 
-            status, worker_pid = worker_state(record.id, holding_send_lock=True)
+            status, _ = worker_state(record.id, holding_send_lock=True)
             if status == "needs-permission":
                 pending = read_pending(record.id) or {}
                 summary = pending.get("summary") or "pending request"
@@ -4696,182 +5062,218 @@ def cmd_send(args: argparse.Namespace) -> int:
                     "EBUSY",
                 )
             if status == "busy":
-                if async_mode:
+                if not wait:
                     raise SubagentError(
                         "session is busy with an active turn; wait for it, "
                         "steer it, or cancel it first",
                         "EBUSY",
                     )
-                # Serialize sync send behind an in-flight async turn without
-                # killing it if our timeout expires before dispatch.
-                try:
-                    prev = query_worker(record.id, {"op": "wait"}, timeout=None)
-                except ConnectFailed:
-                    prev = None
-                if prev and prev.get("status") == "needs_permission":
-                    perm = prev.get("permission") or {}
-                    raise SubagentError(
-                        "session is waiting for a permission decision; "
-                        f"answer it first: {perm.get('summary') or 'pending'}",
-                        "EBUSY",
+                busy_record = record
+            else:
+                model = args.model if args.model is not None else record.model
+                effort = (
+                    args.effort if args.effort is not None else record.effort
+                )
+
+                def revive_worker() -> int:
+                    if not record.session_id:
+                        raise SubagentError(
+                            "worker stopped before creating a native session"
+                        )
+                    resolve_acp_command(record.provider)
+                    return start_worker(
+                        session_key=record.id,
+                        provider=record.provider,
+                        cwd=record.cwd,
+                        model=model,
+                        effort=effort,
+                        native_session_id=record.session_id,
+                        idle_timeout=idle_timeout,
                     )
-                record = load_session(initial.id)
-                if record is None:
-                    raise SubagentError(f"session {initial.id!r} was removed")
-                status, worker_pid = worker_state(
-                    record.id, holding_send_lock=True
-                )
 
-            # Resolve inherited options AFTER waiting behind any active turn
-            # so changes made by that turn (e.g. model, effort) stick.
-            model = args.model if args.model is not None else record.model
-            effort = args.effort if args.effort is not None else record.effort
-
-            def revive_worker() -> int:
-                if not record.session_id:
-                    raise SubagentError(
-                        "worker stopped before creating a native session"
-                    )
-                resolve_acp_command(record.provider)
-                return start_worker(
-                    session_key=record.id,
-                    provider=record.provider,
-                    cwd=record.cwd,
-                    model=model,
-                    effort=effort,
-                    native_session_id=record.session_id,
-                    idle_timeout=idle_timeout,
-                )
-
-            was_warm = status != "stopped"
-            if not was_warm:
-                worker_pid = revive_worker()
-
-            try:
-                result = run_turn_on_worker(
-                    session_key=record.id,
-                    worker_pid=worker_pid,
-                    prompt=prompt,
-                    model=model,
-                    effort=effort,
-                    timeout=None,
-                    permission_timeout=args.permission_timeout,
-                    async_mode=async_mode,
-                    turn_timeout=args.timeout if async_mode else None,
-                )
-            except ConnectFailed:
-                # Worker exited before we connected; prompt was never sent.
+                was_warm = status != "stopped"
                 if not was_warm:
-                    raise SubagentError(
-                        f"could not connect to {record.provider} worker",
-                        "ECONNREFUSED",
+                    revive_worker()
+
+                try:
+                    result = dispatch_turn_on_worker(
+                        session_key=record.id,
+                        prompt=prompt,
+                        model=model,
+                        effort=effort,
+                        permission_timeout=args.permission_timeout,
                     )
-                stop_worker(record.id, holding_send_lock=True)
-                worker_pid = revive_worker()
-                result = run_turn_on_worker(
-                    session_key=record.id,
-                    worker_pid=worker_pid,
-                    prompt=prompt,
-                    model=model,
-                    effort=effort,
-                    timeout=None,
-                    permission_timeout=args.permission_timeout,
-                    async_mode=async_mode,
-                    turn_timeout=args.timeout if async_mode else None,
-                )
+                except ConnectFailed:
+                    if not was_warm:
+                        raise SubagentError(
+                            f"could not connect to {record.provider} worker",
+                            "ECONNREFUSED",
+                        )
+                    stop_worker(record.id, holding_send_lock=True)
+                    revive_worker()
+                    result = dispatch_turn_on_worker(
+                        session_key=record.id,
+                        prompt=prompt,
+                        model=model,
+                        effort=effort,
+                        permission_timeout=args.permission_timeout,
+                    )
+                record = load_session(record.id) or record
+                break
 
-        record = load_session(record.id) or record
+        # Serialize --wait send behind an in-flight turn without killing it if
+        # --timeout expires before dispatch.
+        assert busy_record is not None
+        prev_results, pending_recs, interrupted = _collect_wait_results(
+            [busy_record], wait_any=False, deadline=deadline
+        )
+        if interrupted:
+            print(
+                "wait interrupted (background workers are still running)",
+                file=sys.stderr,
+            )
+            return 130
+        if pending_recs:
+            assert timeout is not None
+            return _emit_wait_timeout(
+                [busy_record],
+                {},
+                pending_recs,
+                timeout=timeout,
+                as_json=args.json,
+            )
+        prev = prev_results.get(busy_record.id)
+        if prev and prev.get("status") == "needs_permission":
+            perm = prev.get("permission") or {}
+            raise SubagentError(
+                "session is waiting for a permission decision; "
+                f"answer it first: {perm.get('summary') or 'pending'}",
+                "EBUSY",
+            )
 
-    return emit_turn_output(
-        record=record,
-        provider=record.provider,
-        cwd=record.cwd,
-        result=result,
+    if not wait or result.get("status") != "running":
+        return emit_turn_output(
+            record=record,
+            provider=record.provider,
+            cwd=record.cwd,
+            result=result,
+            as_json=args.json,
+        )
+
+    expected = (
+        {record.id: str(result["turn_id"])} if result.get("turn_id") else None
+    )
+    return _wait_for_sessions(
+        [record],
+        wait_any=False,
+        timeout=timeout,
+        deadline=deadline,
         as_json=args.json,
+        expected_turn_ids=expected,
     )
 
 
 def cmd_answer(args: argparse.Namespace) -> int:
     allow = args.command == "allow"
-    async_mode = bool(args.async_mode)
-    validate_timeout_arg(args.timeout)
+    wait = bool(args.wait)
+    timeout = require_wait_for_timeout(args.timeout, wait)
     record = resolve_session(args.id)
     with exclusive_lock(send_lock_path(record.id)):
-        status, worker_pid = worker_state(record.id)
+        status, _ = worker_state(record.id)
         if status != "needs-permission":
             raise SubagentError(
                 f"{record.id} has no pending permission request",
                 f"worker status: {status}",
             )
         payload: dict[str, Any] = {
-            "op": "answer-v2" if async_mode else "answer",
+            "op": "answer-v2",
             "allow": allow,
-            "wait": not async_mode,
+            "wait": False,
         }
         if allow:
             payload.update(request_id=args.request_id, operation=args.operation)
         else:
             payload["message"] = args.message
         try:
-            result = request_worker(
-                record.id,
-                worker_pid,
-                payload,
-                CLIENT_READ_TIMEOUT if async_mode else args.timeout,
-                kill_on_abort=not async_mode,
+            result = query_worker(
+                record.id, payload, timeout=CLIENT_READ_TIMEOUT
             )
         except ConnectFailed as exc:
             raise SubagentError(
                 f"could not connect to {record.provider} worker", "ECONNREFUSED"
             ) from exc
         if (
-            async_mode
-            and result.get("raw_error") == "EBUSY"
+            result.get("raw_error") == "EBUSY"
             and "waiting for a permission decision"
             in str(result.get("error") or "")
         ):
             raise SubagentError(
-                "worker predates async permission answers; re-run without "
-                f"--async or stop the worker with 'subagent stop {record.id}'",
+                "worker predates async permission answers; stop the worker "
+                f"with 'subagent stop {record.id}' and resend",
                 "ENOTSUP",
             )
         record = load_session(record.id) or record
 
-    return emit_turn_output(
-        record=record,
-        provider=record.provider,
-        cwd=record.cwd,
-        result=result,
+    if not result.get("ok") or not wait:
+        return emit_turn_output(
+            record=record,
+            provider=record.provider,
+            cwd=record.cwd,
+            result=result,
+            as_json=args.json,
+        )
+
+    expected = (
+        {record.id: str(result["turn_id"])} if result.get("turn_id") else None
+    )
+    return _wait_for_sessions(
+        [record],
+        wait_any=False,
+        timeout=timeout,
         as_json=args.json,
+        expected_turn_ids=expected,
     )
 
 
 def _saved_result_for_session(
     record: SessionRecord,
+    *,
+    expected_turn_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a settled turn result from disk; returns None if still running."""
     status, _ = worker_state(record.id)
+    saved = load_turn_state(record.id)
+    if (
+        expected_turn_id is not None
+        and status != "stopped"
+        and (not saved or saved.get("turn_id") != expected_turn_id)
+    ):
+        return None
     if status == "busy":
         return None
     if status == "needs-permission":
         pending = read_pending(record.id)
-        saved = load_turn_state(record.id) or {}
+        saved_d = saved or {}
         if pending is not None:
             return turn_result(
                 ok=False,
                 session_id=record.session_id,
-                model=saved.get("model") or record.model,
-                model_name=saved.get("model_name") or record.model_name,
-                effort=saved.get("effort") or record.effort,
-                mode=saved.get("mode") or record.mode,
+                model=saved_d.get("model") or record.model,
+                model_name=saved_d.get("model_name") or record.model_name,
+                effort=saved_d.get("effort") or record.effort,
+                mode=saved_d.get("mode") or record.mode,
                 status="needs_permission",
-                turn=saved.get("turn") or record.turns,
-                turn_id=saved.get("turn_id"),
-                last_activity=saved.get("last_activity"),
+                turn=saved_d.get("turn") or record.turns,
+                turn_id=saved_d.get("turn_id"),
+                last_activity=saved_d.get("last_activity"),
                 permission=pending,
+                usage=saved_d.get("usage"),
+                cost=saved_d.get("cost"),
+                context=saved_d.get("context"),
+                tool_calls=saved_d.get("tool_calls"),
+                files_touched=saved_d.get("files_touched"),
             )
 
-    saved = load_turn_state(record.id)
     if saved:
         # If the worker died mid-turn before flushing final failure, report it.
         if status == "stopped" and saved.get("status") in (
@@ -4894,6 +5296,11 @@ def _saved_result_for_session(
                 turn=saved.get("turn") or record.turns,
                 turn_id=saved.get("turn_id"),
                 last_activity=saved.get("last_activity"),
+                usage=saved.get("usage"),
+                cost=saved.get("cost"),
+                context=saved.get("context"),
+                tool_calls=saved.get("tool_calls"),
+                files_touched=saved.get("files_touched"),
             )
         if saved.get("status") == "running":
             return None
@@ -4917,6 +5324,11 @@ def _saved_result_for_session(
             turn_id=saved.get("turn_id"),
             last_activity=saved.get("last_activity"),
             permission=saved.get("permission"),
+            usage=saved.get("usage"),
+            cost=saved.get("cost"),
+            context=saved.get("context"),
+            tool_calls=saved.get("tool_calls"),
+            files_touched=saved.get("files_touched"),
         )
 
     return turn_result(
@@ -4933,9 +5345,10 @@ def _saved_result_for_session(
 
 def _live_status_for_session(
     record: SessionRecord,
-) -> tuple[str, int | None, dict[str, Any] | None]:
+) -> tuple[str, int | None, dict[str, Any] | None, dict[str, Any] | None]:
     status, pid = worker_state(record.id)
     turn_info: dict[str, Any] | None = None
+    capabilities: dict[str, Any] | None = record.capabilities
     if status != "stopped":
         try:
             snap = query_worker(record.id, {"op": "status"}, timeout=1.0)
@@ -4944,40 +5357,33 @@ def _live_status_for_session(
                     status = snap["status"]
                 if isinstance(snap.get("turn"), dict):
                     turn_info = snap["turn"]
+                if isinstance(snap.get("capabilities"), dict):
+                    capabilities = snap["capabilities"]
         except (ConnectFailed, SubagentError, OSError):
             pass
     if turn_info is None:
         turn_info = load_turn_state(record.id)
-    return status, pid, turn_info
+    return status, pid, turn_info, capabilities
 
 
-def cmd_wait(args: argparse.Namespace) -> int:
-    timeout = validate_timeout_arg(args.timeout)
-    deadline = (time.monotonic() + timeout) if timeout is not None else None
-    records: list[SessionRecord] = []
-    seen: set[str] = set()
-    for ref in args.ids:
-        rec = resolve_session(ref)
-        if rec.id not in seen:
-            seen.add(rec.id)
-            records.append(rec)
-
+def _collect_wait_results(
+    records: list[SessionRecord],
+    *,
+    wait_any: bool,
+    deadline: float | None,
+    expected_turn_ids: dict[str, str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[SessionRecord], bool]:
+    """Wait for sessions up to deadline. Returns (results, pending, interrupted)."""
     results: dict[str, dict[str, Any]] = {}
     busy_records: list[SessionRecord] = []
 
     for rec in records:
-        settled = _saved_result_for_session(rec)
+        exp_tid = expected_turn_ids.get(rec.id) if expected_turn_ids else None
+        settled = _saved_result_for_session(rec, expected_turn_id=exp_tid)
         if settled is not None:
             results[rec.id] = settled
-            if args.any:
-                fresh = load_session(rec.id) or rec
-                return emit_turn_output(
-                    record=fresh,
-                    provider=fresh.provider,
-                    cwd=fresh.cwd,
-                    result=settled,
-                    as_json=args.json,
-                )
+            if wait_any:
+                return results, [], False
         else:
             busy_records.append(rec)
 
@@ -4995,7 +5401,6 @@ def cmd_wait(args: argparse.Namespace) -> int:
         buffers.clear()
 
     def connect_waiter(rec: SessionRecord) -> bool:
-        """Connect a waiter socket within deadline; return False if timed out."""
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -5003,10 +5408,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
             sock_timeout = min(CLIENT_READ_TIMEOUT, rem)
         else:
             sock_timeout = CLIENT_READ_TIMEOUT
-        saved = load_turn_state(rec.id) or {}
+        exp_tid = expected_turn_ids.get(rec.id) if expected_turn_ids else None
         wait_req: dict[str, Any] = {"op": "wait"}
-        if saved.get("status") == "running" and saved.get("turn_id"):
-            wait_req["turn_id"] = saved["turn_id"]
+        if exp_tid:
+            wait_req["turn_id"] = exp_tid
+        else:
+            saved = load_turn_state(rec.id) or {}
+            if saved.get("status") == "running" and saved.get("turn_id"):
+                wait_req["turn_id"] = saved["turn_id"]
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(sock_timeout)
         try:
@@ -5021,7 +5430,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             return False
         except OSError:
             conn.close()
-            settled = _saved_result_for_session(rec)
+            settled = _saved_result_for_session(rec, expected_turn_id=exp_tid)
             if settled is not None:
                 results[rec.id] = settled
             else:
@@ -5033,16 +5442,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
             if not connect_waiter(rec):
                 still_pending.extend(busy_records[idx_b:])
                 break
-            if rec.id in results and args.any:
+            if rec.id in results and wait_any:
                 close_all()
-                fresh = load_session(rec.id) or rec
-                return emit_turn_output(
-                    record=fresh,
-                    provider=fresh.provider,
-                    cwd=fresh.cwd,
-                    result=results[rec.id],
-                    as_json=args.json,
-                )
+                return results, [], False
 
         while open_conns:
             if deadline is not None:
@@ -5098,111 +5500,162 @@ def cmd_wait(args: argparse.Namespace) -> int:
                         except ValueError:
                             parsed = None
                     if parsed is None:
-                        parsed = _saved_result_for_session(rec)
+                        exp_tid = (
+                            expected_turn_ids.get(rec.id)
+                            if expected_turn_ids
+                            else None
+                        )
+                        parsed = _saved_result_for_session(
+                            rec, expected_turn_id=exp_tid
+                        )
                     if parsed is None:
-                        # Worker still running after transient EOF; reconnect.
                         if not connect_waiter(rec):
                             still_pending.append(rec)
                         continue
                     results[rec.id] = parsed
 
-                    if args.any:
+                    if wait_any:
                         close_all()
-                        fresh = load_session(rec.id) or rec
-                        return emit_turn_output(
-                            record=fresh,
-                            provider=fresh.provider,
-                            cwd=fresh.cwd,
-                            result=results[rec.id],
-                            as_json=args.json,
-                        )
+                        return results, [], False
 
         pending_recs = list(open_conns.values()) + still_pending
-        if pending_recs:
-            close_all()
-            pending_items: list[dict[str, Any]] = []
-            seen_p: set[str] = set()
-            for rec in pending_recs:
-                if rec.id in seen_p or rec.id in results:
-                    continue
-                seen_p.add(rec.id)
-                st, _ = worker_state(rec.id)
-                turn_info = load_turn_state(rec.id)
-                pending_items.append(
-                    {
-                        "id": rec.id,
-                        "provider": rec.provider,
-                        "status": st,
-                        "duration_seconds": (
-                            turn_info.get("duration_seconds")
-                            if turn_info
-                            else None
-                        ),
-                        "last_activity": (
-                            turn_info.get("last_activity")
-                            if turn_info
-                            else None
-                        ),
-                    }
-                )
-            completed_payloads = [
-                build_turn_json_payload(
-                    load_session(r.id) or r,
-                    r.provider,
-                    r.cwd,
-                    results[r.id],
-                )
-                for r in records
-                if r.id in results
-            ]
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "ok": False,
-                            "status": "timeout",
-                            "timed_out": True,
-                            "pending": pending_items,
-                            "results": completed_payloads,
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(
-                    f"wait timed out after {timeout:g}s (workers still running):",
-                    file=sys.stderr,
-                )
-                for item in pending_items:
-                    elapsed = item.get("duration_seconds")
-                    el_str = f" ({elapsed:g}s)" if elapsed is not None else ""
-                    act = item.get("last_activity") or "running"
-                    print(
-                        f"  {item['id']}: {item['status']}{el_str} — {act}",
-                        file=sys.stderr,
-                    )
-            return EXIT_TIMEOUT
+        return results, pending_recs, False
     except KeyboardInterrupt:
         close_all()
+        return results, [], True
+    finally:
+        close_all()
+
+
+def _emit_wait_timeout(
+    records: list[SessionRecord],
+    results: dict[str, dict[str, Any]],
+    pending_recs: list[SessionRecord],
+    *,
+    timeout: float,
+    as_json: bool,
+) -> int:
+    pending_items: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    for rec in pending_recs:
+        if rec.id in seen_p or rec.id in results:
+            continue
+        seen_p.add(rec.id)
+        st, _ = worker_state(rec.id)
+        turn_info = load_turn_state(rec.id)
+        pending_items.append(
+            {
+                "id": rec.id,
+                "provider": rec.provider,
+                "status": st,
+                "duration_seconds": (
+                    turn_info.get("duration_seconds") if turn_info else None
+                ),
+                "last_activity": (
+                    turn_info.get("last_activity") if turn_info else None
+                ),
+            }
+        )
+    completed_payloads = [
+        build_turn_json_payload(
+            load_session(r.id) or r,
+            r.provider,
+            r.cwd,
+            results[r.id],
+        )
+        for r in records
+        if r.id in results
+    ]
+    if as_json:
+        out: dict[str, Any] = {
+            "ok": False,
+            "status": "timeout",
+            "timed_out": True,
+            "pending": pending_items,
+            "results": completed_payloads,
+        }
+        if len(records) == 1:
+            out["id"] = records[0].id
+        print(json.dumps(out, indent=2))
+    else:
+        print(
+            f"wait timed out after {timeout:g}s (workers still running):",
+            file=sys.stderr,
+        )
+        for item in pending_items:
+            elapsed = item.get("duration_seconds")
+            el_str = f" ({elapsed:g}s)" if elapsed is not None else ""
+            act = item.get("last_activity") or "running"
+            print(
+                f"  {item['id']}: {item['status']}{el_str} — {act}",
+                file=sys.stderr,
+            )
+    return EXIT_TIMEOUT
+
+
+def _wait_for_sessions(
+    records: list[SessionRecord],
+    *,
+    wait_any: bool,
+    timeout: float | None,
+    as_json: bool,
+    deadline: float | None = None,
+    expected_turn_ids: dict[str, str] | None = None,
+    cleanup_failed_spawn: bool = False,
+) -> int:
+    if deadline is None and timeout is not None:
+        deadline = time.monotonic() + timeout
+    results, pending_recs, interrupted = _collect_wait_results(
+        records,
+        wait_any=wait_any,
+        deadline=deadline,
+        expected_turn_ids=expected_turn_ids,
+    )
+    if interrupted:
         print(
             "wait interrupted (background workers are still running)",
             file=sys.stderr,
         )
         return 130
-    finally:
-        close_all()
-
-    if len(records) == 1:
-        rec = load_session(records[0].id) or records[0]
-        return emit_turn_output(
-            record=rec,
-            provider=rec.provider,
-            cwd=rec.cwd,
-            result=results[rec.id],
-            as_json=args.json,
+    if pending_recs:
+        assert timeout is not None
+        return _emit_wait_timeout(
+            records, results, pending_recs, timeout=timeout, as_json=as_json
         )
 
-    if args.json:
+    if wait_any:
+        winner = next(r for r in records if r.id in results)
+        fresh = load_session(winner.id) or winner
+        return emit_turn_output(
+            record=fresh,
+            provider=fresh.provider,
+            cwd=fresh.cwd,
+            result=results[winner.id],
+            as_json=as_json,
+        )
+
+    if len(records) == 1:
+        rec = records[0]
+        res = results[rec.id]
+        if cleanup_failed_spawn and not keep_turn(res):
+            _cleanup_failed_spawn(rec.id, force=True)
+            return emit_turn_output(
+                record=None,
+                provider=rec.provider,
+                cwd=rec.cwd,
+                result=res,
+                as_json=as_json,
+            )
+        fresh = load_session(rec.id) or rec
+        return emit_turn_output(
+            record=fresh,
+            provider=fresh.provider,
+            cwd=fresh.cwd,
+            result=res,
+            as_json=as_json,
+        )
+
+    if as_json:
         payloads = []
         any_perm = False
         any_fail = False
@@ -5242,6 +5695,113 @@ def cmd_wait(args: argparse.Namespace) -> int:
         elif rc != 0 and exit_code != EXIT_NEEDS_PERMISSION:
             exit_code = rc
     return exit_code
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    timeout = validate_timeout_arg(args.timeout)
+    records: list[SessionRecord] = []
+    seen: set[str] = set()
+    for ref in args.ids:
+        rec = resolve_session(ref)
+        if rec.id not in seen:
+            seen.add(rec.id)
+            records.append(rec)
+    return _wait_for_sessions(
+        records,
+        wait_any=bool(args.any),
+        timeout=timeout,
+        as_json=bool(args.json),
+    )
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    record = resolve_session(args.id)
+    follow = bool(args.follow)
+    timeout = require_wait_for_timeout(args.timeout, follow, flag_name="--follow")
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    want_turn = args.turn
+    since_seq = args.since
+    tail = args.tail
+    if tail is not None and tail <= 0:
+        raise SubagentError("--tail must be a positive integer", "EINVAL")
+
+    ev_path = events_path(record.id)
+    offset = 0
+
+    def matches(obj: dict[str, Any]) -> bool:
+        if want_turn is not None and obj.get("turn") != want_turn:
+            return False
+        if since_seq is not None:
+            seq = obj.get("seq")
+            if not isinstance(seq, int) or seq <= since_seq:
+                return False
+        return True
+
+    def read_new_events() -> list[dict[str, Any]]:
+        nonlocal offset
+        if not ev_path.exists():
+            return []
+        try:
+            with open(ev_path, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.read()
+        except OSError:
+            return []
+        if not raw:
+            return []
+        last_nl = raw.rfind(b"\n")
+        if last_nl < 0:
+            return []
+        chunk = raw[: last_nl + 1]
+        offset += len(chunk)
+        out: list[dict[str, Any]] = []
+        for line in chunk.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and matches(obj):
+                out.append(obj)
+        return out
+
+    initial = read_new_events()
+    if tail is not None:
+        initial = initial[-tail:]
+    for ev in initial:
+        print(json.dumps(ev, separators=(",", ":")), flush=True)
+
+    if not follow:
+        return 0
+
+    try:
+        while True:
+            status, _ = worker_state(record.id)
+            new_events = read_new_events()
+            settled_ev = False
+            for ev in new_events:
+                print(json.dumps(ev, separators=(",", ":")), flush=True)
+                if ev.get("type") in ("turn_end", "permission_request"):
+                    settled_ev = True
+            if status != "busy":
+                # Drain one final time after worker left busy state.
+                for ev in read_new_events():
+                    print(json.dumps(ev, separators=(",", ":")), flush=True)
+                return 0
+            if settled_ev and worker_state(record.id)[0] != "busy":
+                return 0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return EXIT_TIMEOUT
+                sleep_for = min(0.05, rem)
+            else:
+                sleep_for = 0.05
+            time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        return 130
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
@@ -5387,6 +5947,13 @@ def cmd_providers(args: argparse.Namespace) -> int:
         print(json.dumps(catalog, indent=2))
         return 0
 
+    host_tcc = probe_host_tcc()
+    if host_tcc is not None:
+        tcc_parts = [
+            f"{k}={'yes' if v else 'no'}" for k, v in host_tcc.items()
+        ]
+        print(f"host_tcc: {'  '.join(tcc_parts)}")
+
     for provider in PROVIDERS:
         info = catalog.get(provider) or {}
         if not info.get("installed"):
@@ -5404,10 +5971,15 @@ def cmd_providers(args: argparse.Namespace) -> int:
         )
         effort = info.get("default_effort")
         effort_str = f"  effort={effort}" if effort else ""
+        caps = info.get("capabilities") or {}
+        mode = caps.get("default_mode") or info.get("default_mode")
+        mode_str = f"  mode={mode}" if mode else ""
         steer_str = "yes" if info.get("steering") else "no"
+        mcps = caps.get("configured_mcp_servers") or []
+        mcp_str = f"  mcp={','.join(mcps)}" if mcps else ""
         print(
-            f"{provider:<7} default={default_str}{effort_str}  "
-            f"steering={steer_str}"
+            f"{provider:<7} default={default_str}{effort_str}{mode_str}  "
+            f"steering={steer_str}{mcp_str}"
         )
         models = [
             m
@@ -5478,19 +6050,31 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_show(args: argparse.Namespace) -> int:
     record = resolve_session(args.id)
-    status, pid, turn_info = _live_status_for_session(record)
+    status, pid, turn_info, capabilities = _live_status_for_session(record)
     # Reload in case worker updated session_id/model/turns.
     record = load_session(record.id) or record
     data = asdict(record)
     data["status"] = status
     if pid is not None:
         data["worker_pid"] = pid
+    if capabilities is not None:
+        data["capabilities"] = capabilities
     if turn_info:
         data["turn_status"] = turn_info.get("status")
         if turn_info.get("duration_seconds") is not None:
             data["turn_elapsed_seconds"] = turn_info["duration_seconds"]
         if turn_info.get("last_activity"):
             data["last_activity"] = turn_info["last_activity"]
+        if turn_info.get("tool_calls") is not None:
+            data["tool_calls"] = turn_info["tool_calls"]
+        if turn_info.get("files_touched"):
+            data["files_touched"] = list(turn_info["files_touched"])
+        if turn_info.get("usage"):
+            data["usage"] = turn_info["usage"]
+        if turn_info.get("cost"):
+            data["cost"] = turn_info["cost"]
+        if turn_info.get("context"):
+            data["context"] = turn_info["context"]
         if args.activity:
             events = list(turn_info.get("activity") or [])
             tail = max(1, int(args.tail))
@@ -5513,7 +6097,11 @@ def cmd_show(args: argparse.Namespace) -> int:
     for key, value in data.items():
         if key in ("activity", "response"):
             continue
-        if value is not None:
+        if value is None:
+            continue
+        if isinstance(value, (dict, list)):
+            print(f"{key}: {json.dumps(value, separators=(',', ':'))}")
+        else:
             print(f"{key}: {value}")
 
     if args.activity and turn_info:
@@ -5612,6 +6200,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
             sid_hint_path(record.id).unlink(missing_ok=True)
             pending_path(record.id).unlink(missing_ok=True)
             turn_state_path(record.id).unlink(missing_ok=True)
+            events_path(record.id).unlink(missing_ok=True)
             if worker_state(record.id, holding_send_lock=True)[0] == "stopped":
                 worker_lock_path(record.id).unlink(missing_ok=True)
                 turn_lock_path(record.id).unlink(missing_ok=True)
@@ -5668,7 +6257,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_spawn = sub.add_parser("spawn", help="Start a new subagent session")
+    p_spawn = sub.add_parser(
+        "spawn",
+        help="Start a new subagent session (async by default; pass -w/--wait to block)",
+    )
     p_spawn.add_argument(
         "provider",
         help="Target provider (claude, codex, agy) or model alias (e.g. neon, opus, astra)",
@@ -5695,13 +6287,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--name", help="Optional unique human-readable alias for this session"
     )
     p_spawn.add_argument(
-        "--async",
-        dest="async_mode",
+        "-w",
+        "--wait",
         action="store_true",
-        help="Start the turn in the background and return the session handle immediately",
+        help="Wait for the turn to finish or pause on a permission request",
     )
     p_spawn.add_argument(
-        "--timeout", type=float, help="Maximum seconds to wait for completion"
+        "--timeout",
+        type=float,
+        help=(
+            "With --wait, maximum seconds to wait before returning exit code "
+            f"{EXIT_TIMEOUT} (does not stop the worker)"
+        ),
     )
     p_spawn.add_argument(
         "--idle-timeout",
@@ -5722,7 +6319,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.set_defaults(func=cmd_spawn)
 
     p_send = sub.add_parser(
-        "send", help="Send a follow-up message to an existing subagent"
+        "send",
+        help="Send a follow-up message to an existing subagent (async by default; pass -w/--wait to block)",
     )
     p_send.add_argument("id", help="Session ID or name")
     p_send.add_argument(
@@ -5741,13 +6339,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override the provider's reasoning effort level",
     )
     p_send.add_argument(
-        "--async",
-        dest="async_mode",
+        "-w",
+        "--wait",
         action="store_true",
-        help="Dispatch the turn in the background and return immediately",
+        help="Wait for the turn to finish or pause on a permission request",
     )
     p_send.add_argument(
-        "--timeout", type=float, help="Maximum seconds to wait for completion"
+        "--timeout",
+        type=float,
+        help=(
+            "With --wait, maximum seconds to wait before returning exit code "
+            f"{EXIT_TIMEOUT} (does not stop the worker)"
+        ),
     )
     p_send.add_argument(
         "--idle-timeout",
@@ -5767,7 +6370,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wait = sub.add_parser(
         "wait",
-        help="Wait for one or more async subagent turns to finish or pause",
+        help="Wait for one or more subagent turns to finish or pause",
     )
     p_wait.add_argument(
         "ids", nargs="+", help="Session ID(s) or name(s) to wait for"
@@ -5787,6 +6390,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wait.add_argument("--json", action="store_true", help="Emit JSON output")
     p_wait.set_defaults(func=cmd_wait)
+
+    p_events = sub.add_parser(
+        "events",
+        help="Print or stream structured JSONL events for a session",
+    )
+    p_events.add_argument("id", help="Session ID or name")
+    p_events.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Stream live JSONL events until the current turn finishes or pauses",
+    )
+    p_events.add_argument(
+        "--turn", type=int, help="Filter to events from a specific turn number"
+    )
+    p_events.add_argument(
+        "--since",
+        type=int,
+        help="Only emit events with sequence number greater than SEQ",
+    )
+    p_events.add_argument(
+        "--tail",
+        type=int,
+        help="Emit only the last N matching existing events",
+    )
+    p_events.add_argument(
+        "--timeout",
+        type=float,
+        help=(
+            "With --follow, maximum seconds to follow before returning exit "
+            f"code {EXIT_TIMEOUT} (does not stop the worker)"
+        ),
+    )
+    p_events.set_defaults(func=cmd_events)
 
     p_cancel = sub.add_parser(
         "cancel",
@@ -5899,31 +6536,36 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_allow = sub.add_parser(
         "allow",
-        help="Approve a subagent's pending permission request",
+        help="Approve a subagent's pending permission request (async by default; pass -w/--wait to block)",
         description=(
-            "Approve the pending request and wait for the turn to continue. "
-            "Pass the request ID and full operation exactly as printed."
+            "Approve the pending request. Pass the request ID and full "
+            "operation exactly as printed. Pass -w/--wait to block until "
+            "the turn finishes or pauses again."
         ),
     )
     p_allow.add_argument("id", help="Session ID or name")
     p_allow.add_argument("request_id", help="ID of the pending request")
     p_allow.add_argument("operation", help="Complete operation JSON as printed")
     p_deny = sub.add_parser(
-        "deny", help="Deny a subagent's pending permission request"
+        "deny",
+        help="Deny a subagent's pending permission request (async by default; pass -w/--wait to block)",
     )
     p_deny.add_argument("id", help="Session ID or name")
     p_deny.add_argument("--message", help="Reason passed to the subagent")
     for p_answer in (p_allow, p_deny):
         p_answer.add_argument(
-            "--async",
-            dest="async_mode",
+            "-w",
+            "--wait",
             action="store_true",
-            help="Deliver the decision and return immediately without waiting",
+            help="Wait for the turn to finish or pause on another permission request",
         )
         p_answer.add_argument(
             "--timeout",
             type=float,
-            help="Maximum seconds to wait for the turn to continue",
+            help=(
+                "With --wait, maximum seconds to wait before returning exit "
+                f"code {EXIT_TIMEOUT} (does not stop the worker)"
+            ),
         )
         p_answer.add_argument(
             "--json", action="store_true", help="Emit JSON output"

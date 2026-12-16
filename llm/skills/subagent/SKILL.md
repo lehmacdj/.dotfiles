@@ -5,26 +5,36 @@ description: Delegate tasks to and send follow-up messages to claude, codex, or 
 
 Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn and message persistent `claude`, `codex`, or `agy` subagents. Do not invoke `claude`, `codex`, or `agy` directly via shell with raw permission flags—the wrapper runs a lightweight background worker per active session over ACP (`claude-agent-acp`, `codex-acp`, `agy acp`), uses the active Codex sandbox mode and requests auto mode for Claude and agy, passes permission requests the provider cannot settle itself up to you, strips nested-agent environment variables, and automatically revives stopped sessions on follow-up.
 
-## Discover providers and models
+## Core lifecycle model
+
+- `spawn`, `send`, `allow`, and `deny` are **async by default**: they dispatch the turn (or decision) and immediately return the session handle (`status=running`) so `show`, `events`, `steer`, `cancel`, and `wait` are always available.
+- Pass `-w` / `--wait` to block until the turn finishes or pauses on a permission request (shorthand for dispatching and immediately running `wait`).
+- `--timeout <seconds>` only bounds how long waiting blocks (on `wait`, `events --follow`, or `spawn`/`send`/`allow`/`deny` with `-w`/`--wait`). Expiry exits with code `124` and **never kills the worker**—interrupting or stopping a worker is always explicit via `cancel` or `stop`.
+
+## Discover providers, models, and capabilities
 
 ```bash
-subagent providers            # List providers, default models, steering support, and available models
+subagent providers            # List providers, default models, modes, steering, MCP servers, and macOS TCC grants
 subagent providers --refresh  # Re-probe providers instead of reading the cached catalog
+subagent providers --json     # Structured catalog including per-provider capabilities and live host_tcc
 ```
 
-`spawn` accepts either a provider name (`claude`, `codex`, `agy`) or a model alias resolved from the provider catalog (for example `neon` -> `agy` / `gemini-4-neon`, `sol` -> `codex` / `gpt-6.2-sol`, `astra` -> `codex` / `gpt-6.2-astra`, `opus` -> `claude` / `opus`).
+`spawn` accepts either a provider name (`claude`, `codex`, `agy`) or a model alias resolved from the provider catalog (for example `neon` -> `agy` / `gemini-4-neon`, `sol` -> `codex` / `gpt-6.2-sol`, `astra` -> `codex` / `gpt-6.3-astra`, `opus` -> `claude` / `opus`).
+
+Both `providers --json` and `show --json` include a ground-truth `capabilities` object (effective mode, steering support, ACP `agent_info` / `prompt_capabilities` / `mcp_capabilities`, `configured_mcp_servers`, and on macOS live non-prompting `host_tcc` checks for `accessibility` and `screen_recording` evaluated inside the worker).
 
 ## Spawn a subagent
 
 ```bash
-subagent spawn <provider|model> "Your task prompt"
+subagent spawn <provider|model> "Your task prompt"              # Async (default): returns handle immediately
+subagent spawn -w <provider|model> "Your task prompt"           # Block until turn completes or pauses
+subagent spawn -w --timeout 180 <provider|model> "Your prompt"  # Block up to 180s; exits 124 without killing worker
 ```
 
-Every `spawn` prints a header line on `stdout` containing the session handle and active model, followed by the subagent's response:
+Every `spawn` prints a header line on `stdout` containing the session handle and active model (plus the response when `-w`/`--wait` finishes):
 
 ```text
-[subagent id=codex-a3f9c2 provider=codex model=gpt-6.2-astra turn=1]
-...response...
+[subagent id=codex-a3f9c2 provider=codex model=gpt-6.3-astra status=running turn=1]
 ```
 
 Useful options on `spawn`:
@@ -32,29 +42,33 @@ Useful options on `spawn`:
 - `--name <alias>`: Attach a unique human-readable alias (for example `--name reviewer`) so follow-ups can address it by name or ID.
 - `--cwd <dir>`: Run in a specific directory instead of the current working directory.
 - `--model <model>` / `--effort <level>`: Override the provider's default model or reasoning effort (short names like `--model neon` resolve against the provider's ACP model list).
-- `--async`: Start the turn in the background and return immediately with `status=running` so you can fan out multiple subagents in parallel and collect results with `subagent wait`.
+- `-w, --wait`: Wait for the turn to finish or pause on a permission request.
+- `--timeout <seconds>`: Valid only with `--wait`; returns exit code `124` without stopping the worker if the turn is still running.
 - `-f, --prompt-file <path>`: Read a long or multiline prompt from a file (or pass `-f -` / omit the positional prompt to read from stdin). Prefer `--prompt-file` over shell redirections or `$(...)` substitutions so command-prefix permission rules stay matched.
-- `--timeout <seconds>`: Bound how long to wait for a turn before terminating the worker (in `--async` mode, bounds the worker's turn duration; if a native session ID was already created, the session is saved so you can still resume or attach).
-- `--json`: Return structured JSON (`id`, `provider`, `model`, `model_name`, `effort`, `mode`, `session_id`, `cwd`, `turn`, `ok`, `status`, `stop_reason`, `response`, `error`, `notices`, `duration_seconds`).
+- `--json`: Return structured JSON (`id`, `provider`, `model`, `model_name`, `effort`, `mode`, `session_id`, `cwd`, `turn`, `ok`, `status`, `stop_reason`, `response`, `error`, `notices`, `duration_seconds`, plus telemetry `tool_calls`, `files_touched`, and provider-reported `usage`, `cost`, `context`).
 
-If the provider reaches its output token limit, the command prints the partial response and exits with code 1. JSON reports `status: "incomplete"` and `stop_reason: "max_tokens"`. Use the returned session ID to continue with `send`.
+If the provider reaches its output token limit, waiting prints the partial response and exits with code 1. JSON reports `status: "incomplete"` and `stop_reason: "max_tokens"`. Use the returned session ID to continue with `send`.
 
-## Async orchestration, live progress, and mid-turn control
+## Async orchestration, event streams, and mid-turn control
 
-Kick off multiple subagents in parallel with `--async`, monitor progress while they run, steer or interrupt them mid-turn, and wait for results:
+Kick off multiple subagents in parallel, inspect structured JSONL events or live activity while they run, steer or cancel them mid-turn, and wait for results:
 
 ```bash
-subagent spawn --async neon --name design "Review the API design"
-subagent spawn --async sol --name tests "Find missing edge-case tests"
-subagent show design --activity              # Inspect recent tool calls, last step, and partial output
+subagent spawn neon --name design "Review the API design"
+subagent spawn sol --name tests "Find missing edge-case tests"
+subagent events design                       # Print saved structured JSONL events for the session
+subagent events design --follow              # Stream live JSONL events until turn finishes or pauses
+subagent events design --since 12            # Incremental cursor polling for events with seq > 12
+subagent show design --activity              # Human-readable recent timeline, telemetry, and partial output
 subagent steer tests "Focus on auth.py"      # Inject mid-turn guidance into a running turn
 subagent cancel design                       # Cleanly interrupt the in-flight turn (keeps worker warm)
 subagent wait --any design tests             # Return as soon as any one finishes or needs permission
 subagent wait design tests --timeout 60      # Bounded wait; exits 124 on timeout without stopping workers
 ```
 
-- `subagent show <id>` always reports live `turn_status`, `turn_elapsed_seconds`, and `last_activity` (the latest tool call or step) for running sessions. Add `--activity` (and optional `--tail N`) for the full recent timeline and any partial response streamed so far.
-- `subagent wait <id>...` returns immediately if a session already finished (reading its saved turn output) or paused on a permission request (exit code 3). With `--any`, it returns immediately if any given session has already settled, otherwise waits until the first running session finishes or pauses. Unlike `spawn --timeout`, `wait --timeout` exits with code 124 and leaves running workers untouched while printing each still-running session's `last_activity`.
+- `subagent events <id>` emits machine-readable NDJSON/JSONL (`seq`, `ts`, `session`, `turn`, `turn_id`, `type`, plus full structured fields for `turn_start`, `status`, `tool_call`, `tool_call_update`, `plan`, `thought`, `message_delta`, `permission_request`, `permission_decision`, `steer`, `cancel`, `usage`, `turn_end`). Filter with `--turn N`, `--since SEQ`, or `--tail N`; pass `-f`/`--follow` (optionally with `--timeout S`) to stream live until the current turn settles.
+- `subagent show <id>` reports live `turn_status`, `turn_elapsed_seconds`, `last_activity`, `capabilities`, `tool_calls`, `files_touched`, and provider-reported `usage`/`cost`/`context`. Add `--activity` (and optional `--tail N`) for the recent timeline and partial response.
+- `subagent wait <id>...` returns immediately if a session already finished (reading its saved turn output) or paused on a permission request (exit code 3). With `--any`, it returns immediately if any given session has already settled, otherwise waits until the first running session finishes or pauses. `wait --timeout` exits with code `124` and leaves running workers untouched while printing each still-running session's `last_activity`.
 - `subagent cancel <id>` sends ACP `session/cancel` to stop only the current turn while preserving session context and keeping the worker warm. Use `subagent stop <id>` to kill the worker process.
 - `subagent steer <id> "message"` (also accepts `-f <path>` / `-f -`) injects a steering message into an active turn (`claude` and `codex` via ACP `_session/steering`, `agy` via mid-turn `session/prompt` handoff; check `steering=yes/no` in `subagent providers`).
 
@@ -64,27 +78,29 @@ Pass the exact `id` (or `--name` alias) returned by `spawn` to continue the exac
 
 ```bash
 subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
+subagent send -w codex-a3f9c2 "Now add a unit test for the edge case you found."
 ```
 
-Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup), and concurrent synchronous sends serialize automatically (including behind an in-flight `--async` turn). `send --timeout` uses one time budget for the queue, worker startup and the reply. If it expires before dispatch, the active turn continues and the queued prompt is discarded. If it expires after dispatch, the worker is terminated. If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `--async`, `--timeout`, and `--json`.
+Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup). Without `--wait`, `send` fails fast if a turn is already active. With `-w`/`--wait`, `send` serializes behind an in-flight turn (and if `--timeout` expires before dispatch or completion, it exits `124` without killing the active turn). If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `-w`/`--wait`, `--timeout`, and `--json`.
 
 ## Answer permission requests
 
-Each provider settles most tool calls itself (`claude` auto mode and its sandbox, `codex` sandbox and its configured approvals reviewer, `agy` auto mode). When one would normally ask the user, the turn pauses and `spawn`, `send`, `wait`, `allow` or `deny` exits with code 3 and prints the request:
+Each provider settles most tool calls itself (`claude` auto mode and its sandbox, `codex` sandbox and its configured approvals reviewer, `agy` auto mode). When one would normally ask the user, the turn pauses and `wait` (or `spawn`/`send`/`allow`/`deny` with `-w`) exits with code 3 and prints the request:
 
 - Judge the request as you would judge the same tool call of your own. If you would ask the user before doing it yourself, ask them now.
-- Run the printed `subagent allow <session> <request-id> '<operation JSON>'` command on its own. The JSON contains the provider, session working directory and full ACP permission request. The worker checks both the request ID and the exact operation. `subagent show <session>` prints the command again.
+- Run the printed `subagent allow <session> <request-id> '<operation JSON>'` command on its own (add `-w` if you want it to block until the turn settles again). The JSON contains the provider, session working directory and full ACP permission request. The worker checks both the request ID and the exact operation. `subagent show <session>` prints the command again.
 - Long edits use the same approval flow. If the reviewing interface clips the operation, inspect the complete command before approving. If the shell cannot accept a command that large, deny the request and have the agent submit smaller edits that can each be reviewed.
 - `deny` is always safe.
-- Both `allow` and `deny` wait for the rest of the turn by default (pass `--async` to deliver the decision and return immediately). While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied after `--permission-timeout` seconds (on `spawn`/`send`; default `$SUBAGENT_PERMISSION_TIMEOUT` or 1800), and any further request in that turn is denied at once, since nobody is waiting for its result.
+- Both `allow` and `deny` return immediately with `status=running` by default (pass `-w`/`--wait`, optionally with `--timeout`, to wait for the rest of the turn). While a request is pending, `send` is refused; `list` and `show` show `needs-permission`. A request nobody answers is denied after `--permission-timeout` seconds (on `spawn`/`send`; default `$SUBAGENT_PERMISSION_TIMEOUT` or 1800), and any further request in that turn is denied at once.
 
 ## Inspect, stop, attach, and clean up sessions
 
 ```bash
 subagent list                # Sessions for the current working directory (shows model, status, live activity)
 subagent list --all          # Sessions across all directories
-subagent show <id>           # Print saved metadata, model, worker status, and live last_activity
+subagent show <id>           # Print saved metadata, capabilities, telemetry, worker status, and live last_activity
 subagent show <id> --activity # Also print the recent tool/progress timeline and partial/latest response
+subagent events <id>         # Print structured JSONL event stream (add -f/--follow to stream live)
 subagent stop <id>...        # Stop workers (and the sessions they spawned), keeping history resumable
 subagent stop --all          # Stop all running background workers
 subagent attach <id>         # Take over a session interactively in its native CLI
@@ -95,7 +111,7 @@ subagent update              # Install or refresh managed ACP adapters (claude-a
 ## Sandbox and invocation hygiene
 
 - `subagent` launches another provider CLI that needs outbound API access, its own credential/session files, and its own sandbox. Run `subagent ...` as its own standalone command (do not chain unrelated shell commands with `&&`, `;`, `|`, or `$(...)`) so allowlist and sandbox-exclusion prefix rules match cleanly.
-- Host sandbox settings on this machine (auto-allowed subcommands: `spawn`, `send`, `wait`, `cancel`, `steer`, `providers`, `list`, `show`, `stop`, `rm`, `deny`; `allow` is intentionally excluded so approvals are always reviewed):
+- Host sandbox settings on this machine (auto-allowed subcommands: `spawn`, `send`, `wait`, `events`, `cancel`, `steer`, `providers`, `list`, `show`, `stop`, `rm`, `deny`; `allow` is intentionally excluded so approvals are always reviewed):
   - **Claude Code**: `subagent` and `subagent *` are already in `sandbox.excludedCommands` and the subcommands above are in `permissions.allow`. Run `subagent ...` directly **without** `dangerouslyDisableSandbox`—passing `dangerouslyDisableSandbox` forces an unnecessary permission prompt.
   - **Codex**: Run `subagent` with escalated command execution; `~/.codex/rules/subagent.rules` auto-allows the subcommands above.
   - **Antigravity (`agy`)**: Run `subagent` with `BypassSandbox: true`; `~/.gemini/antigravity-cli/settings.json` auto-allows the subcommands above.
