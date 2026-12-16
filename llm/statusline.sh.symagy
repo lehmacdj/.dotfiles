@@ -20,18 +20,27 @@ mapfile -t fields < <(
                and .remaining_fraction != null)
       | ([0, ([100, ((1 - .remaining_fraction) * 100)] | min)] | max);
 
+    # agy sets total_input_tokens to the current context window occupancy
+    # (EstimatedTokensUsed) and computes used_percentage against the active
+    # auto-compaction ceiling while keeping context_window_size at raw model
+    # capacity. Recover the compaction ceiling from total_input_tokens and
+    # used_percentage once tokens are present; avoid showing raw capacity on
+    # turn 0 (0 / 0).
+    (.context_window.total_input_tokens // 0) as $ctx_used |
+    .context_window.used_percentage as $ctx_pct |
+    (if ($ctx_used > 0) and (($ctx_pct // 0) > 0)
+     then (($ctx_used * 100 / $ctx_pct) | round)
+     elif $ctx_pct == null
+     then (.context_window.context_window_size // 0)
+     else 0
+     end) as $ctx_size |
+
     [
       (.conversation_id // .session_id // ""),
       (.workspace.current_dir // .cwd // "?"),
-      (if (.context_window.used_percentage != null)
-          and ((.context_window.context_window_size // 0) > 0)
-       then ((.context_window.used_percentage
-              * .context_window.context_window_size / 100) | round)
-       else ((.context_window.total_input_tokens // 0)
-             + (.context_window.total_output_tokens // 0))
-       end),
-      (.context_window.context_window_size // 0),
-      (.context_window.used_percentage // ""),
+      $ctx_used,
+      $ctx_size,
+      ($ctx_pct // ""),
       (quota_used("\(quota_prefix)-5h") // ""),
       (quota_used("\(quota_prefix)-weekly") // ""),
       (.terminal_width // 0)
@@ -66,7 +75,7 @@ source "$HOME/.dotfiles/shell/format-path.sh"
 format_path --color=ansi "$cwd"
 dir="$REPLY"
 
-# --- context usage (e.g. 149k/1049k 14%) -----------------------------------
+# --- context usage (e.g. 45k/250k 18%) -------------------------------------
 fmt_k() { printf '%dk' $(( (${1:-0} + 500) / 1000 )); }
 ctx=""
 if (( ctx_size > 0 )); then
@@ -76,6 +85,9 @@ if (( ctx_size > 0 )); then
     ctx_pct=$(( ctx_used * 100 / ctx_size ))
   fi
   ctx="$(color_for "$ctx_pct")$(fmt_k "$ctx_used")/$(fmt_k "$ctx_size") ${ctx_pct}%${reset}"
+elif [[ -n "$ctx_pct" ]]; then
+  ctx_pct="$(LC_NUMERIC=C printf '%.0f' "$ctx_pct")"
+  ctx="$(color_for "$ctx_pct")${ctx_pct}%${reset}"
 fi
 
 # --- usage limits (the data behind /usage) ---------------------------------
