@@ -18,6 +18,7 @@
       "Bash(subagent spawn:*)",
       "Bash(subagent send:*)",
       "Bash(subagent wait:*)",
+      "Bash(subagent events:*)",
       "Bash(subagent cancel:*)",
       "Bash(subagent steer:*)",
       "Bash(subagent providers:*)",
