@@ -63,6 +63,10 @@ Timing and benchmarking:
 ## iOS / macOS / Xcode / Swift
 - When writing code that maps error codes to names or descriptions (e.g. `CKError`, Core Data, `NSURLError`), consult the framework headers in the active SDK (`xcrun --show-sdk-path`, e.g. `CloudKit.framework/Headers/CKError.h`, `CoreData.framework/Headers/CoreDataErrors.h`) rather than writing from memory. Their doc comments are more detailed than `localizedDescription`; base the descriptions on them and use the SDK constants in the mapping so values are compiler-checked
 
+## Secrets
+- 1Password (vault `Personal`) holds the secrets that can cost money: paid API keys and cloud credentials. Other secrets (free-tier keys, bot tokens) may stay in gitignored plaintext `.env` files
+- A project that needs 1Password secrets uses a `.env.tpl` of `op://Personal/<item>/<field>` references. Code and run scripts resolve them with the 1Password CLI themselves (e.g. `op read`, `op run`) so I don't have to wrap commands in `op run`
+
 ## Shell Scripting
 - Use `set -euo pipefail` in scripts
 - Prefer using `#!/usr/bin/env bash` as the shebang for bash scripts
