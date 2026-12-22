@@ -42,6 +42,7 @@ bind("cmd+0", "client.font.reset")
 -- == Tabs ====================================================================
 -- cmd+1 to cmd+9 already go to tabs by default. Binding them would hide the
 -- tab number hints.
+bind("cmd+t", "new_home_tab")
 bind("ctrl+tab", "last_tab")
 bind("cmd+ctrl+]", "client.tab.move.forward")
 bind("cmd+ctrl+[", "client.tab.move.backward")

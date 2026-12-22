@@ -193,6 +193,50 @@ rex.action({
 
 -- == Tabs and font ===========================================================
 
+-- Like kitty, tabs start in the home directory and only splits keep the current
+-- one. Rex's own client.tab.new starts in the focused pane's directory, and
+-- Rex 1.0.1 has no setting for that (default_folder only covers new sessions).
+--
+-- The app has to do the switching: with `focus = true` the server makes the tab
+-- active, but the app doesn't give it keyboard focus. The app silently ignores
+-- session.select for a tab it hasn't loaded yet, and nothing reports when it has,
+-- so a script asks until the tab is active. It runs outside the action, because
+-- the app may not be able to switch while it waits for the action to return.
+local select_window = [=[
+local target = { session_id = rex.args.session, window_id = rex.args.window }
+for i = 1, 500 do
+  rex.client.queue("session.select", target)
+  local view = rex.session.view({ session_id = target.session_id })
+  if not view or view.active_window_id == target.window_id then return end
+end
+error("Rex didn't switch to the new tab", 0)
+]=]
+
+rex.action({
+  name = "new_home_tab",
+  title = "New Tab in Home Directory",
+  category = "Tab",
+  run = function(ctx)
+    local window = check(rex.session.new_window({
+      session_id = ctx.session_id,
+      -- without an app, such as from the CLI, only the server can switch
+      focus = ctx.client_id == nil,
+      layout = rex.layout.block({
+        flavor = "com.superlogical.terminal.shell",
+        options = { cwd = os.getenv("HOME") },
+      }),
+    }))
+    if ctx.client_id then
+      check(rex.exec.start({
+        -- the server that runs this is the rex binary, which may not be on PATH
+        "/bin/sh", "-c", 'exec "$(ps -o comm= -p $PPID)" "$@"', "sh",
+        "-C", ctx.client_id, "do", "-s", ctx.session_id, "-e", select_window,
+        "session=" .. ctx.session_id, "window=" .. window.window_id,
+      }, { detach = true }))
+    end
+  end,
+})
+
 -- Switches to the previously active tab, so pressing it twice comes back.
 rex.action({
   name = "last_tab",
