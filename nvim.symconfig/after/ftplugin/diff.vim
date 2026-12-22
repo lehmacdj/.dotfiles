@@ -1,2 +1,3 @@
-lua require'my.misc'.disable_autoformat()
-set list
+" trailing whitespace is significant in diffs
+let b:keep_trailing_whitespace = 1
+setlocal list

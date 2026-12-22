@@ -30,8 +30,8 @@ endfunction
 nnoremap <buffer> <LocalLeader>o <Cmd>call <SID>open_interactive(12)<CR>
 
 " Find and open GHC simplifier output in vertical split
-nnoremap <LocalLeader>vs <Cmd>call OpenDumpSimpl('dump-simpl')<CR>
-nnoremap <LocalLeader>vd <Cmd>call OpenDumpSimpl('p.dump-simpl')<CR>
+nnoremap <buffer> <LocalLeader>vs <Cmd>call OpenDumpSimpl('dump-simpl')<CR>
+nnoremap <buffer> <LocalLeader>vd <Cmd>call OpenDumpSimpl('p.dump-simpl')<CR>
 
 function! OpenDumpSimpl(dump_type)
     " Get the module name from the current file
@@ -130,9 +130,8 @@ function! s:start_buffer(command, options, height) abort
   silent call termopen(a:command, a:options)
 
   silent file 'term://' . a:command
-  set bufhidden=hide
-  set noswapfile
-  set hidden
+  setlocal bufhidden=hide
+  setlocal noswapfile
   let l:buffer_id = bufnr('%')
   let s:intero_job_id = b:terminal_job_id
 

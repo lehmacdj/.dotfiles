@@ -8,7 +8,7 @@ endfunction
 
 " strip all whitespace from a file
 function! my#misc#StripWhitespace() abort
-  if !g:do_autoformat
+  if !g:do_autoformat || exists('b:keep_trailing_whitespace')
     return
   endif
   let l:pos = getpos('.')

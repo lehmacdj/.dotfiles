@@ -7,4 +7,4 @@ function! CppGetCounterPart()
     return l:name
 endfunction
 
-nnoremap <expr> <LocalLeader>s ':edit ' . CppGetCounterPart() . '<CR>'
+nnoremap <buffer> <expr> <LocalLeader>s ':edit ' . CppGetCounterPart() . '<CR>'
