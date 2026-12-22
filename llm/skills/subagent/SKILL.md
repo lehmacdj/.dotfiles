@@ -105,7 +105,7 @@ subagent stop <id>...        # Stop workers (and the sessions they spawned), kee
 subagent stop --all          # Stop all running background workers
 subagent attach <id>         # Take over a session interactively in its native CLI
 subagent rm <id>...          # Stop workers and forget the sessions (and the sessions they spawned)
-subagent update              # Install or refresh managed ACP adapters (claude-agent-acp, codex-acp)
+subagent update              # Install the pinned ACP adapter versions (claude-agent-acp, codex-acp); does nothing if they are installed
 ```
 
 ## Sandbox and invocation hygiene
@@ -115,6 +115,6 @@ subagent update              # Install or refresh managed ACP adapters (claude-a
   - **Claude Code**: `subagent` and `subagent *` are already in `sandbox.excludedCommands` and the subcommands above are in `permissions.allow`. Run `subagent ...` directly **without** `dangerouslyDisableSandbox`—passing `dangerouslyDisableSandbox` forces an unnecessary permission prompt.
   - **Codex**: Run `subagent` with escalated command execution; `~/.codex/rules/subagent.rules` auto-allows the subcommands above.
   - **Antigravity (`agy`)**: Run `subagent` with `BypassSandbox: true`; `~/.gemini/antigravity-cli/settings.json` auto-allows the subcommands above.
-- Each provider enforces its own policy under your settings (`claude` uses `claude-agent-acp` in `auto` mode with your `~/.claude/settings.json` sandbox; `codex` preserves the active mode reported by `codex-acp`, including read-only, workspace-write and agent auto-review; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass. If Codex reports full access or a mode whose sandbox cannot be verified, the worker stops before sending the prompt. The current adapter reports custom profiles by name only. Managed npm adapters live in `~/.local/share/subagent/acp/`, install lazily on first use, and refresh in the background when stale or after the underlying CLI updates.
+- Each provider enforces its own policy under your settings (`claude` uses `claude-agent-acp` in `auto` mode with your `~/.claude/settings.json` sandbox; `codex` preserves the active mode reported by `codex-acp`, including read-only, workspace-write and agent auto-review; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass. If Codex reports full access or a mode whose sandbox cannot be verified, the worker stops before sending the prompt. The current adapter reports custom profiles by name only. Managed npm adapters live in `~/.local/share/subagent/acp/`, and are pinned to exact versions (`acp_version` in `~/.dotfiles/bin/subagent`). They are installed by `subagent update`, or on the next `spawn`/`send` when missing or not at the pinned version; they never update on their own. To upgrade one, change its pin and run `subagent update`.
 - Sessions spawned from inside a subagent record it as their parent; stopping or removing the parent (or its worker idling out) stops them too.
 - Avoid spawning your own provider unless specifically requested; prefer native subagents for same-provider delegation and `subagent` for cross-provider delegation.

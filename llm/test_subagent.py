@@ -638,6 +638,13 @@ class SubagentTestBase(unittest.TestCase):
             )
         return proc
 
+    def wait_until(self, condition, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail("condition not met in time")
+            time.sleep(0.05)
+
     def read_traces(self) -> list[dict]:
         if not self.trace_file.exists():
             return []
@@ -1257,6 +1264,89 @@ class AsyncAndControlTests(SubagentTestBase):
         )
         d3 = json.loads(r3.stdout)
         self.assertEqual(d3["model"], "sonnet")
+class InternalsTests(SubagentTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, self.base_env())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_npm(self, body: str) -> dict[str, str]:
+        npm = self.bin_dir / "npm"
+        npm.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        npm.chmod(0o755)
+        return {"PATH": f"{self.bin_dir}:{os.environ['PATH']}"}
+
+    def test_update_installs_only_the_pinned_versions(self) -> None:
+        log = self.root / "npm.jsonl"
+        env = self.fake_npm(
+            f"""
+import json, pathlib, sys
+args = sys.argv[1:]
+with open({str(log)!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+modules = pathlib.Path(args[args.index("--prefix") + 1], "node_modules")
+(modules / ".bin").mkdir(parents=True)
+for arg in args:
+    if arg.startswith("@"):
+        package, version = arg.rsplit("@", 1)
+        (modules / package).mkdir(parents=True)
+        (modules / package / "package.json").write_text(
+            json.dumps({{"version": version}})
+        )
+        (modules / ".bin" / package.split("/")[1]).touch()
+"""
+        )
+        pins = {
+            s.acp_bin: s.acp_version for s in subagent.npm_adapter_specs()
+        }
+
+        def update() -> dict:
+            r = self.run_cli(["update", "--json"], extra_env=env, check=True)
+            return json.loads(r.stdout)
+
+        self.assertEqual(update()["current"], pins)
+        self.assertEqual(update()["previous"], pins)
+        calls = [json.loads(ln) for ln in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1, "nothing to do the second time")
+        self.assertIn("--ignore-scripts", calls[0])
+
+        # Another installed version is replaced by the pinned one.
+        for package in (self.data_dir / "acp" / "current").glob(
+            "node_modules/@*/*/package.json"
+        ):
+            package.write_text('{"version": "999.0.0"}')
+        self.assertEqual(set(update()["previous"].values()), {"999.0.0"})
+        self.assertEqual(update()["current"], pins)
+
+    def test_npm_timeout_kills_its_children(self) -> None:
+        pid_file = self.root / "npm-child.pid"
+        env = self.fake_npm(
+            f"""
+import pathlib, subprocess, time
+child = subprocess.Popen(["sleep", "60"])
+pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))
+time.sleep(60)
+"""
+        )
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(subagent, "ADAPTER_INSTALL_TIMEOUT", 1.0),
+            self.assertRaisesRegex(subagent.SubagentError, "timed out"),
+        ):
+            subagent.install_acp_adapters()
+
+        def child_gone() -> bool:
+            try:
+                os.kill(int(pid_file.read_text()), 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        self.wait_until(child_gone)
+        self.assertEqual(list((self.data_dir / "acp").glob(".staging-*")), [])
+
+
 class AllowlistTests(unittest.TestCase):
     # `allow` must be reviewed like the command it approves, `attach` is
     # interactive, and `update` installs software.

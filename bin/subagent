@@ -38,8 +38,6 @@ PROVIDER_FAMILY_ALIASES: dict[str, str] = {
 DEFAULT_IDLE_TIMEOUT = 1800.0  # 30 minutes
 # How long a paused turn waits for allow/deny before denying the request.
 DEFAULT_PERMISSION_TIMEOUT = 1800.0
-# How often to refresh managed npm ACP adapters in the background (seconds).
-DEFAULT_ADAPTER_TTL = 7 * 86400.0  # 7 days
 DEFAULT_PROVIDERS_CACHE_TTL = 86400.0  # 1 day
 PROVIDER_PROBE_TIMEOUT = 20.0
 DEFAULT_CANCEL_TIMEOUT = 10.0
@@ -88,6 +86,7 @@ class ProviderSpec:
     effort_config_id: str = "thought_level"
     acp_args: tuple[str, ...] = ()
     acp_package: str | None = None
+    acp_version: str | None = None
     acp_bin: str | None = None
     cli_env_var: str | None = None
     attach_arg: str = "--resume"
@@ -97,6 +96,11 @@ class ProviderSpec:
         return [self.cli, self.attach_arg, session_id]
 
 
+# acp_version pins the npm adapters to versions that were tried with this script.
+# They run with the user's provider credentials, so a new release must not start
+# running just because it was published. To upgrade, change the version here and
+# run `subagent update`. Only the adapters themselves are pinned: npm still
+# picks the versions of their dependencies when it installs them.
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "claude": ProviderSpec(
         name="claude",
@@ -104,6 +108,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         preferred_modes=("auto", "default"),
         effort_config_id="effort",
         acp_package="@agentclientprotocol/claude-agent-acp",
+        acp_version="0.119.0",
         acp_bin="claude-agent-acp",
         cli_env_var="CLAUDE_CODE_EXECUTABLE",
         attach_arg="--resume",
@@ -114,6 +119,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         preferred_modes=(),
         effort_config_id="reasoning_effort",
         acp_package="@agentclientprotocol/codex-acp",
+        acp_version="2.16.1",
         acp_bin="codex-acp",
         cli_env_var="CODEX_PATH",
         attach_arg="resume",
@@ -255,16 +261,8 @@ def acp_current_link() -> Path:
     return acp_root_dir() / "current"
 
 
-def acp_meta_path() -> Path:
-    return acp_root_dir() / "meta.json"
-
-
 def acp_update_lock_path() -> Path:
     return acp_root_dir() / "update.lock"
-
-
-def acp_update_log_path() -> Path:
-    return acp_root_dir() / "update.log"
 
 
 def session_path(session_key: str) -> Path:
@@ -865,7 +863,7 @@ def exclusive_lock(path: Path) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------------
-# Managed ACP adapter installation and refresh
+# Managed ACP adapter installation
 # ---------------------------------------------------------------------------
 
 
@@ -877,38 +875,6 @@ def adapter_bin_path(spec: ProviderSpec, root: Path | None = None) -> Path:
     assert spec.acp_bin is not None
     base = root if root is not None else acp_current_link()
     return base / "node_modules" / ".bin" / spec.acp_bin
-
-
-def read_acp_meta() -> dict[str, Any]:
-    try:
-        data = json.loads(acp_meta_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def write_acp_meta(meta: dict[str, Any]) -> None:
-    path = acp_meta_path()
-    payload = json.dumps(meta, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".meta-")
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-        os.replace(tmp_path, path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def current_cli_realpaths() -> dict[str, str]:
-    paths: dict[str, str] = {}
-    for spec in npm_adapter_specs():
-        found = shutil.which(spec.cli)
-        if found:
-            paths[spec.name] = os.path.realpath(found)
-    return paths
 
 
 def read_installed_versions(prefix: Path) -> dict[str, str]:
@@ -923,6 +889,15 @@ def read_installed_versions(prefix: Path) -> dict[str, str]:
         except (OSError, ValueError):
             continue
     return versions
+
+
+def pinned_adapters_installed() -> bool:
+    specs = npm_adapter_specs()
+    return all(
+        adapter_bin_path(spec).is_file() for spec in specs
+    ) and read_installed_versions(acp_current_link()) == {
+        spec.acp_bin: spec.acp_version for spec in specs
+    }
 
 
 def prune_old_adapter_dirs(keep: set[Path]) -> None:
@@ -949,27 +924,63 @@ def prune_old_adapter_dirs(keep: set[Path]) -> None:
             pass
 
 
-def install_acp_adapters(
-    *,
-    blocking: bool = True,
-    only_if_missing: bool = False,
-) -> tuple[dict[str, str], dict[str, str]] | None:
-    """Install npm ACP adapters into a versioned dir and atomically swap current."""
-    lock_file = acp_update_lock_path()
-    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+def run_npm_install(prefix: Path, packages: list[str]) -> None:
+    cmd = [
+        "npm",
+        "install",
+        "--omit=optional",
+        "--no-audit",
+        "--no-fund",
+        # The pinned adapters and their dependencies have no install scripts,
+        # so anything that wants to run here did not get reviewed.
+        "--ignore-scripts",
+        "--prefix",
+        str(prefix),
+        *packages,
+    ]
+    # npm starts processes of its own. In a separate group, all of them can be
+    # stopped together.
+    with subprocess.Popen(
+        cmd,
+        cwd=str(prefix),
+        env=clean_child_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
         try:
-            fcntl.flock(fd, flags)
-        except BlockingIOError:
-            return None
+            stdout, stderr = proc.communicate(timeout=ADAPTER_INSTALL_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            terminate_process_group(proc)
+            raise SubagentError(
+                f"timed out installing ACP adapters after "
+                f"{ADAPTER_INSTALL_TIMEOUT:g}s",
+                "ETIMEDOUT",
+            ) from exc
+        except BaseException:
+            # Ctrl-C reaches only our own process group.
+            terminate_process_group(proc)
+            raise
+    if proc.returncode != 0:
+        detail = (stderr or stdout or "").strip()[-600:]
+        raise SubagentError(
+            "failed to install ACP adapters via npm",
+            f"exit={proc.returncode}" + (f": {detail}" if detail else ""),
+        )
 
-        specs = npm_adapter_specs()
-        if only_if_missing and all(
-            adapter_bin_path(spec).is_file() for spec in specs
-        ):
-            cur = read_installed_versions(acp_current_link())
-            return cur, cur
+
+def install_acp_adapters() -> tuple[dict[str, str], dict[str, str]]:
+    """Install the pinned ACP adapters unless they are already current.
+
+    Installs into a versioned dir and atomically swaps `current`. Returns the
+    versions before and after.
+    """
+    with exclusive_lock(acp_update_lock_path()):
+        old_versions = read_installed_versions(acp_current_link())
+        if pinned_adapters_installed():
+            return old_versions, old_versions
 
         if not shutil.which("npm"):
             raise SubagentError(
@@ -977,41 +988,15 @@ def install_acp_adapters(
                 "ENOENT",
             )
 
-        old_versions = read_installed_versions(acp_current_link())
+        specs = npm_adapter_specs()
         root = acp_root_dir()
-        staging: Path | None = (
-            root / f".staging-{os.getpid()}-{secrets.token_hex(3)}"
-        )
+        staging = root / f".staging-{os.getpid()}-{secrets.token_hex(3)}"
         staging.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            "npm",
-            "install",
-            "--omit=optional",
-            "--no-audit",
-            "--no-fund",
-            "--prefix",
-            str(staging),
-            *(f"{spec.acp_package}@latest" for spec in specs),
-        ]
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(staging),
-                env=clean_child_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=ADAPTER_INSTALL_TIMEOUT,
+            run_npm_install(
+                staging,
+                [f"{spec.acp_package}@{spec.acp_version}" for spec in specs],
             )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()
-                if len(detail) > 600:
-                    detail = detail[-600:]
-                raise SubagentError(
-                    "failed to install ACP adapters via npm",
-                    f"exit={proc.returncode}" + (f": {detail}" if detail else ""),
-                )
 
             for spec in specs:
                 if not adapter_bin_path(spec, staging).is_file():
@@ -1020,102 +1005,32 @@ def install_acp_adapters(
                         "ENOENT",
                     )
 
-            new_versions = read_installed_versions(staging)
             target = root / f"v-{int(time.time())}-{secrets.token_hex(3)}"
             os.replace(staging, target)
-            staging = None  # ownership moved to target
-
-            tmp_link = root / f".current-{os.getpid()}-{secrets.token_hex(3)}"
-            os.symlink(target.name, tmp_link)
-            try:
-                os.replace(tmp_link, acp_current_link())
-            except OSError:
-                tmp_link.unlink(missing_ok=True)
-                raise
-
-            write_acp_meta(
-                {
-                    "updated_at": time.time(),
-                    "updated_at_iso": now_iso(),
-                    "versions": new_versions,
-                    "cli_paths": current_cli_realpaths(),
-                }
-            )
-            prune_old_adapter_dirs({target})
-            return old_versions, new_versions
-        except subprocess.TimeoutExpired as exc:
-            raise SubagentError(
-                f"timed out installing ACP adapters after "
-                f"{ADAPTER_INSTALL_TIMEOUT:g}s",
-                "ETIMEDOUT",
-            ) from exc
         finally:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
-    finally:
+            # Already gone if it was moved to target.
+            shutil.rmtree(staging, ignore_errors=True)
+
+        tmp_link = root / f".current-{os.getpid()}-{secrets.token_hex(3)}"
+        os.symlink(target.name, tmp_link)
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-
-def adapter_ttl() -> float:
-    raw = os.environ.get("SUBAGENT_ADAPTER_TTL")
-    if raw is None or raw == "":
-        return DEFAULT_ADAPTER_TTL
-    try:
-        return float(raw)
-    except ValueError:
-        return DEFAULT_ADAPTER_TTL
-
-
-def should_refresh_adapters() -> bool:
-    ttl = adapter_ttl()
-    if ttl <= 0:
-        return False
-    meta = read_acp_meta()
-    updated_at = meta.get("updated_at")
-    if not isinstance(updated_at, (int, float)):
-        return True
-    if time.time() - float(updated_at) >= ttl:
-        return True
-    saved_paths = meta.get("cli_paths")
-    if not isinstance(saved_paths, dict):
-        return True
-    for name, resolved in current_cli_realpaths().items():
-        if saved_paths.get(name) != resolved:
-            return True
-    return False
-
-
-def trigger_background_adapter_refresh() -> None:
-    if not shutil.which("npm"):
-        return
-    held, _ = _is_lock_held(acp_update_lock_path())
-    if held:
-        return
-    cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "_update-adapters",
-    ]
-    try:
-        with open(acp_update_log_path(), "a", encoding="utf-8") as log_fh:
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=log_fh,
-                start_new_session=True,
-            )
-    except OSError:
-        pass
+            os.replace(tmp_link, acp_current_link())
+        except OSError:
+            tmp_link.unlink(missing_ok=True)
+            raise
+        prune_old_adapter_dirs({target})
+        return old_versions, read_installed_versions(target)
 
 
 def resolve_acp_command(
-    provider: str, *, allow_background_refresh: bool = True
+    provider: str, *, install: bool = True
 ) -> tuple[list[str], dict[str, str]]:
-    """Return (argv, extra_env) to launch the ACP server for provider."""
+    """Return (argv, extra_env) to launch the ACP server for provider.
+
+    Workers pass install=False and use whatever is installed. A worker that
+    started before the pins changed still has the old ones in memory, and would
+    otherwise put the old adapters back.
+    """
     spec = PROVIDER_SPECS.get(provider)
     if spec is None:
         raise SubagentError(f"unsupported provider {provider!r}")
@@ -1147,16 +1062,9 @@ def resolve_acp_command(
     if not spec.acp_package:
         return [cli_path, *spec.acp_args], {}
 
-    managed = adapter_bin_path(spec)
-    if not managed.is_file():
-        print(
-            "Installing ACP adapters (first run)...",
-            file=sys.stderr,
-            flush=True,
-        )
-        install_acp_adapters(blocking=True, only_if_missing=True)
-    elif allow_background_refresh and should_refresh_adapters():
-        trigger_background_adapter_refresh()
+    if install and not pinned_adapters_installed():
+        print("Installing ACP adapters...", file=sys.stderr, flush=True)
+        install_acp_adapters()
 
     current_dir = acp_current_link().resolve()
     resolved_bin = adapter_bin_path(spec, current_dir)
@@ -1383,9 +1291,7 @@ def _probe_single_provider(provider: str) -> dict[str, Any]:
         }
 
     try:
-        cmd, extra_env = resolve_acp_command(
-            provider, allow_background_refresh=False
-        )
+        cmd, extra_env = resolve_acp_command(provider, install=False)
     except SubagentError as exc:
         return {
             "provider": provider,
@@ -1633,16 +1539,16 @@ def load_provider_catalog(*, refresh: bool = False) -> dict[str, dict[str, Any]]
         except (OSError, ValueError):
             pass
 
-    # Ensure managed npm adapters are installed once before probing in parallel.
+    # Install managed npm adapters once, before probing in parallel.
     for p in PROVIDERS:
         spec = PROVIDER_SPECS[p]
         if (
             spec.acp_package
             and not os.environ.get(f"SUBAGENT_ACP_BIN_{p.upper()}")
             and shutil.which(spec.cli)
-            and not adapter_bin_path(spec).is_file()
+            and not pinned_adapters_installed()
         ):
-            install_acp_adapters(blocking=True, only_if_missing=True)
+            install_acp_adapters()
             break
 
     providers: dict[str, dict[str, Any]] = {}
@@ -1881,9 +1787,7 @@ class AcpDriver:
         self._prompt_capabilities = None
         self._mcp_capabilities = None
 
-        cmd, extra_env = resolve_acp_command(
-            self.provider, allow_background_refresh=False
-        )
+        cmd, extra_env = resolve_acp_command(self.provider, install=False)
         env = clean_child_env()
         env.update(extra_env)
         self._close_stderr()
@@ -2203,7 +2107,10 @@ class AcpDriver:
         code = err.get("code") if isinstance(err, dict) else None
         detail = f"code={code}"
         if hint_update and self.spec.acp_package:
-            detail += "; try 'subagent update' to refresh ACP adapters"
+            detail += (
+                f"; if {self.spec.cli} was updated recently, {self.spec.acp_bin}"
+                " may need a newer version (acp_version in bin/subagent)"
+            )
         raise SubagentError(f"{action}: {msg}", detail)
 
     def format_eof_error(self) -> SubagentError:
@@ -6209,9 +6116,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    result = install_acp_adapters(blocking=True, only_if_missing=False)
-    assert result is not None
-    old_versions, new_versions = result
+    old_versions, new_versions = install_acp_adapters()
     if args.json:
         print(
             json.dumps(
@@ -6230,18 +6135,9 @@ def cmd_update(args: argparse.Namespace) -> int:
         before = old_versions.get(spec.acp_bin) or "not installed"
         after = new_versions.get(spec.acp_bin) or "unknown"
         if before == after:
-            print(f"{spec.acp_bin}: {after} (up to date)")
+            print(f"{spec.acp_bin}: {after} (pinned version, already installed)")
         else:
             print(f"{spec.acp_bin}: {before} -> {after}")
-    return 0
-
-
-def cmd_update_adapters(_args: argparse.Namespace) -> int:
-    try:
-        install_acp_adapters(blocking=False, only_if_missing=False)
-    except SubagentError as exc:
-        print(f"{now_iso()} {exc.format_text()}", file=sys.stderr)
-        return 1
     return 0
 
 
@@ -6529,7 +6425,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_update = sub.add_parser(
         "update",
-        help="Install or update managed ACP adapters (claude-agent-acp, codex-acp)",
+        help=(
+            "Install the ACP adapter versions pinned in this script "
+            "(claude-agent-acp, codex-acp)"
+        ),
     )
     p_update.add_argument("--json", action="store_true", help="Emit JSON output")
     p_update.set_defaults(func=cmd_update)
@@ -6584,10 +6483,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT
     )
     p_worker.set_defaults(func=run_worker_main)
-
-    # Internal background refresh invoked when managed ACP adapters go stale.
-    p_upd_bg = sub.add_parser("_update-adapters", help=argparse.SUPPRESS)
-    p_upd_bg.set_defaults(func=cmd_update_adapters)
 
     return parser
 
