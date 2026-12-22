@@ -33,7 +33,7 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
 
   -- always mappings (these make sense regardless of the capabilities of
   -- the server
-  buf_set_keymap('n', '<Leader>lr', '<cmd>LspRestart<CR>')
+  buf_set_keymap('n', '<Leader>lr', '<cmd>lsp restart<CR>')
 
   -- always attach diagnostics mappings because it doesn't look like there
   -- is a capability for it + it doesn't hurt because these mappings don't

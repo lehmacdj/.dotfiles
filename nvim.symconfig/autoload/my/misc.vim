@@ -170,6 +170,8 @@ function! my#misc#commit_dictionary_word(visual_mode = 'not_visual') abort
   " a later misspelling. Recreating zg would also require its fallback and
   " Visual selection rules. Parsing its success message depends on locale.
   let l:word = readfile(l:spellfile, '', -1)[0]
+  " Uses git, not jj, so that this also works on systems without jj. If jj has
+  " uncommitted changes they end up in a stray head; rebase onto it to fix that.
   let l:git = ['git', '-C', $DOTFILES, '--literal-pathspecs']
   let l:output = system(l:git + ['add', '--intent-to-add', '--', l:spellfile])
   if !v:shell_error
