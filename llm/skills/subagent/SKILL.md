@@ -9,7 +9,8 @@ Use the `subagent` command (on `PATH` from `~/.dotfiles/bin/subagent`) to spawn 
 
 - `spawn`, `send`, `allow`, and `deny` are **async by default**: they dispatch the turn (or decision) and immediately return the session handle (`status=running`) so `show`, `events`, `steer`, `cancel`, and `wait` are always available.
 - Pass `-w` / `--wait` to block until the turn finishes or pauses on a permission request (shorthand for dispatching and immediately running `wait`).
-- `--timeout <seconds>` only bounds how long waiting blocks (on `wait`, `events --follow`, or `spawn`/`send`/`allow`/`deny` with `-w`/`--wait`). Expiry exits with code `124` and **never kills the worker**—interrupting or stopping a worker is always explicit via `cancel` or `stop`.
+- `--timeout <seconds>` only bounds how long waiting blocks (on `wait`, `events --follow`, or `spawn`/`send`/`allow`/`deny` with `-w`/`--wait`). Expiry exits with code `124` and **never kills the worker**—interrupting or stopping a worker is always explicit via `cancel` or `stop`. The exception is `cancel --timeout`: it bounds how long the cancellation may take, and expiry exits with code `1` because the cancel failed.
+- All duration flags take a positive, finite number of seconds.
 
 ## Discover providers, models, and capabilities
 
@@ -47,7 +48,7 @@ Useful options on `spawn`:
 - `-f, --prompt-file <path>`: Read a long or multiline prompt from a file (or pass `-f -` / omit the positional prompt to read from stdin). Prefer `--prompt-file` over shell redirections or `$(...)` substitutions so command-prefix permission rules stay matched.
 - `--json`: Return structured JSON (`id`, `provider`, `model`, `model_name`, `effort`, `mode`, `session_id`, `cwd`, `turn`, `ok`, `status`, `stop_reason`, `response`, `error`, `notices`, `duration_seconds`, plus telemetry `tool_calls`, `files_touched`, and provider-reported `usage`, `cost`, `context`).
 
-If the provider reaches its output token limit, waiting prints the partial response and exits with code 1. JSON reports `status: "incomplete"` and `stop_reason: "max_tokens"`. Use the returned session ID to continue with `send`.
+If the provider reaches its output token limit, waiting prints the partial response and exits with code 1. JSON reports `status: "incomplete"` and `stop_reason: "max_tokens"`. Use the returned session ID to continue with `send`. A failed turn also prints whatever response it produced before the error.
 
 ## Async orchestration, event streams, and mid-turn control
 
@@ -68,7 +69,7 @@ subagent wait design tests --timeout 60      # Bounded wait; exits 124 on timeou
 
 - `subagent events <id>` emits machine-readable NDJSON/JSONL (`seq`, `ts`, `session`, `turn`, `turn_id`, `type`, plus full structured fields for `turn_start`, `status`, `tool_call`, `tool_call_update`, `plan`, `thought`, `message_delta`, `permission_request`, `permission_decision`, `steer`, `cancel`, `usage`, `turn_end`). Filter with `--turn N`, `--since SEQ`, or `--tail N`; pass `-f`/`--follow` (optionally with `--timeout S`) to stream live until the current turn settles.
 - `subagent show <id>` reports live `turn_status`, `turn_elapsed_seconds`, `last_activity`, `capabilities`, `tool_calls`, `files_touched`, and provider-reported `usage`/`cost`/`context`. Add `--activity` (and optional `--tail N`) for the recent timeline and partial response.
-- `subagent wait <id>...` returns immediately if a session already finished (reading its saved turn output) or paused on a permission request (exit code 3). With `--any`, it returns immediately if any given session has already settled, otherwise waits until the first running session finishes or pauses. `wait --timeout` exits with code `124` and leaves running workers untouched while printing each still-running session's `last_activity`.
+- `subagent wait <id>...` returns immediately if a session already finished (reading its saved turn output) or paused on a permission request (exit code 3). With `--any`, it returns immediately if any given session has already settled, otherwise waits until the first running session finishes or pauses. `wait --timeout` exits with code `124` and leaves running workers untouched while printing each still-running session's `last_activity`. Without `--timeout` it waits as long as the turn runs, but fails with exit code 1 if a running worker accepts no connections for 15 seconds.
 - `subagent cancel <id>` sends ACP `session/cancel` to stop only the current turn while preserving session context and keeping the worker warm. Use `subagent stop <id>` to kill the worker process.
 - `subagent steer <id> "message"` (also accepts `-f <path>` / `-f -`) injects a steering message into an active turn (`claude` and `codex` via ACP `_session/steering`, `agy` via mid-turn `session/prompt` handoff; check `steering=yes/no` in `subagent providers`).
 
@@ -116,5 +117,5 @@ subagent update              # Install the pinned ACP adapter versions (claude-a
   - **Codex**: Run `subagent` with escalated command execution; `~/.codex/rules/subagent.rules` auto-allows the subcommands above.
   - **Antigravity (`agy`)**: Run `subagent` with `BypassSandbox: true`; `~/.gemini/antigravity-cli/settings.json` auto-allows the subcommands above.
 - Each provider enforces its own policy under your settings (`claude` uses `claude-agent-acp` in `auto` mode with your `~/.claude/settings.json` sandbox; `codex` preserves the active mode reported by `codex-acp`, including read-only, workspace-write and agent auto-review; `agy` uses `agy acp --sandbox` in `auto` mode), never unrestricted host bypass. If Codex reports full access or a mode whose sandbox cannot be verified, the worker stops before sending the prompt. The current adapter reports custom profiles by name only. Managed npm adapters live in `~/.local/share/subagent/acp/`, and are pinned to exact versions (`acp_version` in `~/.dotfiles/bin/subagent`). They are installed by `subagent update`, or on the next `spawn`/`send` when missing or not at the pinned version; they never update on their own. To upgrade one, change its pin and run `subagent update`.
-- Sessions spawned from inside a subagent record it as their parent; stopping or removing the parent (or its worker idling out) stops them too.
+- Sessions spawned from inside a subagent record it as their parent; stopping or removing the parent (or its worker idling out) stops them too. A parent does not idle out while a session it spawned is mid-turn.
 - Avoid spawning your own provider unless specifically requested; prefer native subagents for same-provider delegation and `subagent` for cross-provider delegation.

@@ -46,6 +46,12 @@ WORKER_START_TIMEOUT = 15.0
 CLIENT_READ_TIMEOUT = 5.0
 CHILD_STOP_GRACE = 3.0
 WORKER_STOP_GRACE = 6.0
+# A stopping worker gives the sessions spawned inside it less time than its own
+# caller gives it. Otherwise it could be killed while still waiting for them.
+DESCENDANT_STOP_GRACE = WORKER_STOP_GRACE - 1.0
+# How long `wait` retries a worker that is running but not accepting requests.
+WORKER_UNREACHABLE_GRACE = 15.0
+WAIT_RETRY_INTERVAL = 0.2
 MAX_ACTIVITY_EVENTS = 100
 ACTIVITY_FLUSH_INTERVAL = 0.5
 # Exit code of spawn/send/allow/deny/wait when the turn paused on a permission
@@ -187,13 +193,13 @@ def seconds_setting(
     flag_value: float | None, env_name: str, default: float
 ) -> float:
     """A duration from its flag, else its environment variable, else default."""
-    if flag_value is not None and flag_value > 0:
+    if flag_value is not None:
         return flag_value
     try:
         val = float(os.environ.get(env_name) or default)
     except ValueError:
         return default
-    return val if val > 0 else default
+    return val if math.isfinite(val) and val > 0 else default
 
 
 def default_idle_timeout() -> float:
@@ -302,28 +308,31 @@ def events_path(session_key: str) -> Path:
 
 
 def _last_event_seq(session_key: str) -> int:
-    path = events_path(session_key)
+    """Sequence number of the last complete event, or 0 if there is none."""
+    window = 8192
     try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            if size == 0:
-                return 0
-            fh.seek(max(0, size - 8192))
-            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        with open(events_path(session_key), "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            while True:
+                start = max(0, size - window)
+                fh.seek(start)
+                lines = fh.read(size - start).split(b"\n")
+                if start > 0:
+                    del lines[0]  # may have lost its beginning
+                for line in reversed(lines):
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and isinstance(obj.get("seq"), int):
+                        return obj["seq"]
+                if start == 0:
+                    return 0
+                # Events have no size limit (a tool call can carry a whole
+                # file), so look further back until one fits.
+                window *= 4
     except OSError:
         return 0
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict) and isinstance(obj.get("seq"), int):
-                return obj["seq"]
-        except ValueError:
-            continue
-    return 0
 
 
 def append_event_line(session_key: str, event: dict[str, Any]) -> None:
@@ -793,7 +802,9 @@ def _is_lock_held(path: Path) -> tuple[bool, str]:
         return False, ""
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Shared, so that two probes at once do not take each other for
+            # the holder. Real holders lock exclusively.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             try:
                 content = os.pread(fd, 128, 0).decode("utf-8", errors="replace")
@@ -804,6 +815,23 @@ def _is_lock_held(path: Path) -> tuple[bool, str]:
         return False, ""
     finally:
         os.close(fd)
+
+
+def flock_past_probes(fd: int) -> bool:
+    """Lock fd exclusively; return False if another process really holds it.
+
+    _is_lock_held takes the lock for a moment to probe it, so one failed
+    attempt does not mean that the lock is in use.
+    """
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def worker_pids(
@@ -2168,13 +2196,6 @@ def send_json_line(conn: socket.socket, obj: dict[str, Any]) -> None:
     conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
 
 
-def safe_send_json_line(conn: socket.socket, obj: dict[str, Any]) -> None:
-    try:
-        send_json_line(conn, obj)
-    except OSError:
-        pass
-
-
 def unlink_if_same_inode(path: Path, expected_ino: int | None) -> None:
     if expected_ino is None:
         return
@@ -2390,13 +2411,11 @@ class WorkerServer:
         fd = os.open(
             turn_lock_path(self.session_key), os.O_CREAT | os.O_RDWR, 0o600
         )
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+        if not flock_past_probes(fd):
             os.close(fd)
             raise SubagentError(
                 "session turn lock is already held by another process", "EBUSY"
-            ) from exc
+            )
         self.turn_lock_fd = fd
 
     def _release_turn_lock(self) -> None:
@@ -2657,17 +2676,11 @@ class WorkerServer:
         self.tool_index = {}
         self.seen_tool_call_ids = set()
 
-        perm_timeout = seconds_setting(
-            req.get("permission_timeout"),
-            "SUBAGENT_PERMISSION_TIMEOUT",
-            DEFAULT_PERMISSION_TIMEOUT,
-        )
-
         self.turn_args = {
             "prompt": prompt,
             "model": req_model,
             "effort": req_effort,
-            "permission_timeout": perm_timeout,
+            "permission_timeout": float(req["permission_timeout"]),
         }
 
         stamp = now_iso()
@@ -2873,9 +2886,7 @@ class WorkerServer:
     def _activate_permission(self, perm: dict[str, Any]) -> None:
         request = perm["request"]
         self.pending_perm = perm
-        pending_path(self.session_key).write_text(
-            json.dumps(request, indent=2) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(pending_path(self.session_key), request)
         if self.active_turn is not None:
             self._flush_message_delta()
             self.active_turn.status = "needs_permission"
@@ -3714,14 +3725,6 @@ class WorkerServer:
         self, conn: socket.socket, req: dict[str, Any]
     ) -> None:
         op = req.get("op")
-        if op == "stop":
-            safe_send_json_line(conn, {"ok": True})
-            try:
-                conn.close()
-            except OSError:
-                pass
-            raise SystemExit(0)
-
         if op == "status":
             self._queue_reply(conn, self._status_snapshot())
             return
@@ -3787,16 +3790,18 @@ class WorkerServer:
             self._record_activity("cancel", "cancel requested")
             self._emit_event("cancel", reason="requested")
             self._flush_turn_state(force=True)
-            if self.phase == "prompt" and self.driver.native_session_id:
+            prompt_sent = (
+                self.phase == "prompt" and self.driver.native_session_id
+            )
+            if prompt_sent:
                 self.driver.send_notification(
                     "session/cancel",
                     {"sessionId": self.driver.native_session_id},
                 )
             self._cancel_all_pending_permissions()
-            if self.phase == "prompt" and self.driver.native_session_id:
-                self.cancel_waiters.append(conn)
-            else:
-                self.cancel_waiters.append(conn)
+            self.cancel_waiters.append(conn)
+            if not prompt_sent:
+                # The provider has no turn to cancel yet.
                 self.driver.close()
                 self._finish_turn(
                     ok=False,
@@ -3905,7 +3910,11 @@ class WorkerServer:
                 )
             return
 
-        if op in ("answer", "answer-v2"):
+        # The suffix of "turn" and "answer" is their protocol version. Raise it
+        # when their meaning changes: a worker keeps running its old code after
+        # an upgrade, and must refuse such a request instead of misreading it
+        # (query_worker explains the refusal to the user).
+        if op == "answer-v3":
             # Expire overdue permission before accepting any decision.
             self._expire_pending_permission_if_due(time.monotonic())
             if self.pending_perm is None:
@@ -3977,29 +3986,25 @@ class WorkerServer:
             self._send_permission_outcome(
                 perm["rpc_id"], perm["options"], allow=allow
             )
-            if req.get("wait", True) is False:
-                self._queue_reply(
-                    conn,
-                    turn_result(
-                        ok=True,
-                        session_id=self.driver.native_session_id,
-                        model=self.driver._current_model or self.driver.model,
-                        model_name=self.driver._current_model_name,
-                        effort=self.driver._current_effort
-                        or self.driver.effort,
-                        mode=self.driver._current_mode,
-                        status="running",
-                        turn=self.active_turn.turn,
-                        turn_id=self.active_turn.turn_id,
-                    ),
-                )
-                self._activate_next_queued_permission()
-            else:
-                self.waiters.append(conn)
-                self._activate_next_queued_permission()
+            self._queue_reply(
+                conn,
+                turn_result(
+                    ok=True,
+                    session_id=self.driver.native_session_id,
+                    model=self.driver._current_model or self.driver.model,
+                    model_name=self.driver._current_model_name,
+                    effort=self.driver._current_effort
+                    or self.driver.effort,
+                    mode=self.driver._current_mode,
+                    status="running",
+                    turn=self.active_turn.turn,
+                    turn_id=self.active_turn.turn_id,
+                ),
+            )
+            self._activate_next_queued_permission()
             return
 
-        if op in ("turn", "turn-v2", "turn-v3"):
+        if op == "turn-v4":
             if self.pending_perm is not None:
                 req_summary = self.pending_perm["request"]["summary"]
                 self._queue_reply(
@@ -4048,24 +4053,21 @@ class WorkerServer:
                 assert self.last_turn is not None
                 self._queue_reply(conn, self.last_turn.to_turn_result())
                 return
-            if req.get("wait", True) is False:
-                self._queue_reply(
-                    conn,
-                    turn_result(
-                        ok=True,
-                        session_id=self.driver.native_session_id,
-                        model=self.active_turn.model,
-                        model_name=self.active_turn.model_name,
-                        effort=self.active_turn.effort,
-                        mode=self.active_turn.mode,
-                        status="running",
-                        turn=self.active_turn.turn,
-                        turn_id=self.active_turn.turn_id,
-                        last_activity=self.active_turn.last_activity,
-                    ),
-                )
-            else:
-                self.waiters.append(conn)
+            self._queue_reply(
+                conn,
+                turn_result(
+                    ok=True,
+                    session_id=self.driver.native_session_id,
+                    model=self.active_turn.model,
+                    model_name=self.active_turn.model_name,
+                    effort=self.active_turn.effort,
+                    mode=self.active_turn.mode,
+                    status="running",
+                    turn=self.active_turn.turn,
+                    turn_id=self.active_turn.turn_id,
+                    last_activity=self.active_turn.last_activity,
+                ),
+            )
             return
 
         self._queue_reply(
@@ -4196,7 +4198,12 @@ class WorkerServer:
         if self.active_turn is None and not self.writing_clients:
             if now - self.last_active >= self.idle_timeout:
                 send_held, _ = _is_lock_held(send_lock_path(self.session_key))
-                if send_held:
+                # Exiting stops the sessions spawned from this one, so stay
+                # for another idle period while any of them is mid-turn.
+                if send_held or any(
+                    worker_state(child.id)[0] in ("busy", "needs-permission")
+                    for child in descendants(self.session_key)
+                ):
                     self.last_active = now
                 else:
                     return False
@@ -4206,103 +4213,88 @@ class WorkerServer:
 
     def run(self) -> None:
         self.srv.setblocking(False)
-        try:
-            while True:
-                rlist: list[Any] = [self.srv]
-                out_fd = self.driver.stdout_fd()
-                if out_fd is not None:
-                    rlist.append(out_fd)
-                rlist.extend(self.reading_clients.keys())
-                rlist.extend(self.waiters)
-                rlist.extend(self.cancel_waiters)
-                rlist.extend(conn for conn, _, _ in self.steer_waiters.values())
+        while True:
+            rlist: list[Any] = [self.srv]
+            out_fd = self.driver.stdout_fd()
+            if out_fd is not None:
+                rlist.append(out_fd)
+            rlist.extend(self.reading_clients.keys())
+            rlist.extend(self.waiters)
+            rlist.extend(self.cancel_waiters)
+            rlist.extend(conn for conn, _, _ in self.steer_waiters.values())
 
-                wlist: list[Any] = list(self.writing_clients.keys())
-                if self.driver.has_pending_writes():
-                    in_fd = self.driver.stdin_fd()
-                    if in_fd is not None:
-                        wlist.append(in_fd)
+            wlist: list[Any] = list(self.writing_clients.keys())
+            if self.driver.has_pending_writes():
+                in_fd = self.driver.stdin_fd()
+                if in_fd is not None:
+                    wlist.append(in_fd)
 
-                poll_wait = self._compute_poll_timeout()
-                try:
-                    readable, writable, _ = select.select(
-                        rlist, wlist, [], poll_wait
-                    )
-                except InterruptedError:
-                    continue
-
-                if not self._check_timers():
-                    break
-
-                if writable:
-                    if self.driver.has_pending_writes():
-                        self.driver.flush_writes()
-                    for conn in list(self.writing_clients.keys()):
-                        if conn in writable:
-                            self._write_client_socket(conn)
-
-                if out_fd is not None and (
-                    out_fd in readable or self.driver.has_buffered_stdout()
-                ):
-                    messages, eof = self.driver.read_available()
-                    for obj in messages:
-                        self._handle_acp_message(obj)
-                    if eof:
-                        err = self.driver.format_eof_error()
-                        self.driver.close()
-                        if self.active_turn is not None:
-                            self._finish_turn(
-                                ok=False,
-                                status="failed",
-                                error=err.message,
-                                raw_error=err.detail,
-                            )
-                        else:
-                            break
-
-                self._prune_disconnected_waiters(readable)
-
-                for conn in list(self.reading_clients.keys()):
-                    if conn in readable:
-                        self._read_client_socket(conn)
-
-                if self.srv in readable:
-                    self._accept_client()
-
-                if not self._check_timers():
-                    break
-        except SystemExit:
-            pass
-        finally:
-            if self.active_turn is not None:
-                self._finish_turn(
-                    ok=False,
-                    status="failed",
-                    error=f"{self.provider} worker stopped before finishing",
-                    raw_error="SIGTERM",
+            poll_wait = self._compute_poll_timeout()
+            try:
+                readable, writable, _ = select.select(
+                    rlist, wlist, [], poll_wait
                 )
-            self._close_all_clients()
-            self._release_turn_lock()
-            self.driver.close()
+            except InterruptedError:
+                continue
+
+            if not self._check_timers():
+                break
+
+            if writable:
+                if self.driver.has_pending_writes():
+                    self.driver.flush_writes()
+                for conn in list(self.writing_clients.keys()):
+                    if conn in writable:
+                        self._write_client_socket(conn)
+
+            if out_fd is not None and (
+                out_fd in readable or self.driver.has_buffered_stdout()
+            ):
+                messages, eof = self.driver.read_available()
+                for obj in messages:
+                    self._handle_acp_message(obj)
+                if eof:
+                    err = self.driver.format_eof_error()
+                    self.driver.close()
+                    if self.active_turn is not None:
+                        self._finish_turn(
+                            ok=False,
+                            status="failed",
+                            error=err.message,
+                            raw_error=err.detail,
+                        )
+                    else:
+                        break
+
+            self._prune_disconnected_waiters(readable)
+
+            for conn in list(self.reading_clients.keys()):
+                if conn in readable:
+                    self._read_client_socket(conn)
+
+            if self.srv in readable:
+                self._accept_client()
+
+            if not self._check_timers():
+                break
+
+    def shut_down(self) -> None:
+        if self.active_turn is not None:
+            self._finish_turn(
+                ok=False,
+                status="failed",
+                error=f"{self.provider} worker stopped before finishing",
+                raw_error="SIGTERM",
+            )
+        self._close_all_clients()
+        self._release_turn_lock()
+        self.driver.close()
 
 
 def run_worker_main(args: argparse.Namespace) -> int:
-    # Acquire exclusive worker lock first (retry briefly in case a status check
-    # momentarily holds it).
     lock_file = worker_lock_path(args.id)
     lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-    acquired = False
-    deadline = time.monotonic() + 0.5
-    while True:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-            break
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.01)
-    if not acquired:
+    if not flock_past_probes(lock_fd):
         os.close(lock_fd)
         return 0
 
@@ -4326,8 +4318,16 @@ def run_worker_main(args: argparse.Namespace) -> int:
     sock_file = socket_path(args.id)
     bound_ino: int | None = None
     srv: socket.socket | None = None
+    server: WorkerServer | None = None
+
+    def ignore_stop_signals() -> None:
+        # The CLI and a parent worker can both signal this one. The second
+        # signal must not cut the cleanup short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     def handle_term(_signum: int, _frame: Any) -> None:
+        ignore_stop_signals()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, handle_term)
@@ -4336,7 +4336,11 @@ def run_worker_main(args: argparse.Namespace) -> int:
     try:
         sock_file.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(sock_file))
+        try:
+            srv.bind(str(sock_file))
+        except OSError as exc:
+            exc.filename = str(sock_file)  # bind() leaves it out
+            raise
         try:
             os.chmod(sock_file, 0o600)
         except OSError:
@@ -4364,20 +4368,37 @@ def run_worker_main(args: argparse.Namespace) -> int:
     except SystemExit:
         pass
     finally:
-        if srv is not None:
-            srv.close()
-        unlink_if_same_inode(sock_file, bound_ino)
-        pending_path(args.id).unlink(missing_ok=True)
-        # Children are only reachable through this session; stop them too.
+        ignore_stop_signals()
+        # Sessions spawned from this one are only reachable through it, so stop
+        # them too. Signal them before closing the provider: whoever stops this
+        # worker waits WORKER_STOP_GRACE for all of it.
+        deadline = time.monotonic() + DESCENDANT_STOP_GRACE
         for child in descendants(args.id):
             try:
-                stop_worker(child.id)
-            except OSError:
+                signal_worker(child.id)
+            except (OSError, SubagentError):
                 pass
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if server is not None:
+                server.shut_down()
         finally:
-            os.close(lock_fd)
+            if srv is not None:
+                srv.close()
+            unlink_if_same_inode(sock_file, bound_ino)
+            pending_path(args.id).unlink(missing_ok=True)
+            try:
+                # List them again: until it was closed, the provider could
+                # spawn more.
+                stop_workers(
+                    [child.id for child in descendants(args.id)],
+                    deadline=deadline,
+                )
+            except (OSError, SubagentError):
+                pass
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
     return 0
 
 
@@ -4386,78 +4407,77 @@ def run_worker_main(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def wait_worker_stopped(session_key: str, timeout: float = 2.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        status, _ = worker_state(session_key)
+def signal_worker(session_key: str) -> int | None:
+    """Ask a worker to exit; return its pid, or None if none is running."""
+    deadline = time.monotonic() + 1.0
+    while True:
+        status, pid, _ = worker_pids(session_key)
         if status == "stopped":
-            return True
-        time.sleep(0.05)
-    return worker_state(session_key)[0] == "stopped"
+            return None
+        if pid is not None:
+            break
+        # It is starting, or just rewriting its pid file.
+        if time.monotonic() >= deadline:
+            raise SubagentError(
+                f"could not find the worker process of {session_key}", "ESRCH"
+            )
+        time.sleep(0.01)
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    return pid
 
 
-def kill_worker_hard(session_key: str, pid: int | None = None) -> None:
-    _, cur_pid, child_pid = worker_pids(session_key)
-    if pid is not None and cur_pid is not None and cur_pid != pid:
-        # A replacement worker is already running; only signal the generation
-        # the caller actually observed and leave the new worker's socket alone.
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        return
-    target_pid = pid if pid is not None else cur_pid
-    if isinstance(target_pid, int):
-        try:
-            os.killpg(target_pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        if not wait_worker_stopped(session_key, timeout=WORKER_STOP_GRACE):
-            # Re-read child_pid in case it spawned just before SIGTERM, then
-            # SIGKILL both process groups so no provider can outlive the worker.
-            _, latest_pid, latest_child = worker_pids(session_key)
-            if latest_pid is not None and latest_pid != target_pid:
-                return
-            for pgid in {
-                p
-                for p in (target_pid, child_pid, latest_child)
-                if isinstance(p, int)
-            }:
+def stop_workers(
+    session_keys: list[str], *, deadline: float | None = None
+) -> set[str]:
+    """Stop workers and return the ids of those that were running.
+
+    All of them are signalled before any is waited for, so they share one grace
+    period however many there are. What still runs after it is killed.
+    """
+    running: dict[str, int] = {}
+    for key in session_keys:
+        pid = signal_worker(key)
+        if pid is not None:
+            running[key] = pid
+    if deadline is None:
+        deadline = time.monotonic() + WORKER_STOP_GRACE
+
+    def still_running(key: str) -> bool:
+        # A queued send may already have started a new worker. That one has
+        # another pid and is not ours to stop. The pid is None for a moment
+        # while the worker rewrites its pid file.
+        status, pid, _ = worker_pids(key)
+        return status != "stopped" and pid in (None, running[key])
+
+    def wait_for_exit(keys: list[str], until: float) -> list[str]:
+        """Return the workers that are still running at the given time."""
+        while True:
+            keys = [k for k in keys if still_running(k)]
+            if not keys or time.monotonic() >= until:
+                return keys
+            time.sleep(0.05)
+
+    stuck = wait_for_exit(list(running), deadline)
+    for key in stuck:
+        child_pid = worker_pids(key)[2]
+        if not still_running(key):
+            continue
+        # The provider has its own process group and must not outlive the worker.
+        for pgid in (running[key], child_pid):
+            if pgid is not None:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            wait_worker_stopped(session_key, timeout=1.0)
-    if worker_state(session_key)[0] == "stopped":
-        socket_path(session_key).unlink(missing_ok=True)
+    wait_for_exit(stuck, time.monotonic() + 1.0)
 
-
-def stop_worker(
-    session_key: str, *, holding_send_lock: bool = False
-) -> bool:
-    status, pid, _ = worker_pids(session_key)
-    if status == "stopped":
-        socket_path(session_key).unlink(missing_ok=True)
-        return False
-
-    if status == "warm" or holding_send_lock:
-        sock_file = socket_path(session_key)
-        try:
-            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            conn.settimeout(1.0)
-            try:
-                conn.connect(str(sock_file))
-                send_json_line(conn, {"op": "stop"})
-                recv_json_line(conn)
-            finally:
-                conn.close()
-        except (OSError, ValueError):
-            pass
-        if wait_worker_stopped(session_key, timeout=WORKER_STOP_GRACE):
-            return True
-
-    kill_worker_hard(session_key, pid)
-    return True
+    for key in session_keys:
+        if worker_state(key)[0] == "stopped":
+            socket_path(key).unlink(missing_ok=True)
+    return set(running)
 
 
 def start_worker(
@@ -4549,6 +4569,14 @@ def query_worker(
             raise SubagentError(
                 "subagent worker stopped or closed before replying", "EOF"
             )
+        if str(resp.get("error")).startswith("unsupported worker request"):
+            # Stopping it could interrupt the sessions it spawned, so leave
+            # that decision to the user.
+            raise SubagentError(
+                "the worker was started by a different version of subagent; "
+                f"run 'subagent stop {session_key}' and repeat the command",
+                resp["error"],
+            )
         return resp
     except socket.timeout as exc:
         raise SubagentError(
@@ -4566,11 +4594,10 @@ def dispatch_turn_on_worker(
     permission_timeout: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "op": "turn-v3",
+        "op": "turn-v4",
         "prompt": prompt,
         "model": model,
         "effort": effort,
-        "wait": False,
         # Resolved here: a warm worker's environment may be stale.
         "permission_timeout": seconds_setting(
             permission_timeout,
@@ -4578,19 +4605,7 @@ def dispatch_turn_on_worker(
             DEFAULT_PERMISSION_TIMEOUT,
         ),
     }
-    result = query_worker(session_key, payload, timeout=CLIENT_READ_TIMEOUT)
-
-    # An older, already-running worker rejects this opcode before dispatch.
-    # Stopping it can interrupt descendants, so leave that decision visible.
-    if (
-        result.get("raw_error") == "ENOENT"
-        and result.get("error") == "no permission request is pending"
-    ):
-        raise SubagentError(
-            "worker predates the current worker protocol; "
-            f"run 'subagent stop {session_key}' and repeat the command"
-        )
-    return result
+    return query_worker(session_key, payload, timeout=CLIENT_READ_TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
@@ -4598,14 +4613,17 @@ def dispatch_turn_on_worker(
 # ---------------------------------------------------------------------------
 
 
-def validate_timeout_arg(timeout: float | None) -> float | None:
-    if timeout is None:
-        return None
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise SubagentError(
-            "--timeout must be a positive finite number of seconds"
+def positive_seconds(text: str) -> float:
+    """argparse type of every duration flag."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive, finite number of seconds, not {text!r}"
         )
-    return timeout
+    return value
 
 
 def format_subagent_header(
@@ -4734,14 +4752,7 @@ def emit_turn_output(
             "The turn is paused until you answer. Decide as you would for your "
             "own tool call:"
         )
-        command = allow_command(record.id, permission)
-        if command:
-            print(f"  allow: {command}")
-        else:
-            print(
-                "  This worker predates bound approvals. "
-                "Stop it and resend the task."
-            )
+        print(f"  allow: {allow_command(record.id, permission)}")
         print(f"  deny:  subagent deny {record.id}")
         return EXIT_NEEDS_PERMISSION
 
@@ -4750,13 +4761,14 @@ def emit_turn_output(
         raw = result.get("raw_error")
         detail = f" ({raw})" if raw else ""
         print(f"error: {err}{detail}", file=sys.stderr)
-        if status not in ("incomplete", "cancelled"):
-            return 1
 
-    assert record is not None
-    status_tag = status if status in ("incomplete", "cancelled") else None
-    print(format_subagent_header(record, result, status_tag=status_tag))
     body = str(result.get("response") or "")
+    if status == "failed" and not body:
+        return 1
+    # A failed first turn has no record: its session was already removed.
+    if record is not None:
+        status_tag = None if ok else status
+        print(format_subagent_header(record, result, status_tag=status_tag))
     if body and not body.endswith("\n"):
         print(body)
     else:
@@ -4777,10 +4789,7 @@ def approval_text(request: dict[str, Any]) -> str:
     )
 
 
-def allow_command(session_key: str, permission: dict[str, Any]) -> str | None:
-    if "cwd" not in permission:
-        # Workers started before approvals were bound to the full operation.
-        return None
+def allow_command(session_key: str, permission: dict[str, Any]) -> str:
     # An external reviewer may see only argv. Keep the full operation visible.
     return shlex.join(
         [
@@ -4805,18 +4814,17 @@ def keep_turn(result: dict[str, Any]) -> bool:
 def require_wait_for_timeout(
     timeout: float | None, wait: bool, flag_name: str = "--wait"
 ) -> float | None:
-    validated = validate_timeout_arg(timeout)
-    if validated is not None and not wait:
+    if timeout is not None and not wait:
         raise SubagentError(
             f"--timeout requires {flag_name} "
             "(timeouts only bound waiting and never kill workers)",
             "EINVAL",
         )
-    return validated
+    return timeout
 
 
 def _cleanup_failed_spawn(session_key: str, *, force: bool = False) -> None:
-    stop_worker(session_key, holding_send_lock=True)
+    stop_workers([session_key])
     saved = load_session(session_key)
     if force or saved is None or not saved.session_id:
         session_path(session_key).unlink(missing_ok=True)
@@ -4877,7 +4885,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             try:
                 save_session(record)
             except BaseException:
-                stop_worker(session_key, holding_send_lock=True)
+                stop_workers([session_key])
                 raise
         try:
             result = dispatch_turn_on_worker(
@@ -5016,7 +5024,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                             f"could not connect to {record.provider} worker",
                             "ECONNREFUSED",
                         )
-                    stop_worker(record.id, holding_send_lock=True)
+                    stop_workers([record.id])
                     revive_worker()
                     result = dispatch_turn_on_worker(
                         session_key=record.id,
@@ -5093,9 +5101,8 @@ def cmd_answer(args: argparse.Namespace) -> int:
                 f"worker status: {status}",
             )
         payload: dict[str, Any] = {
-            "op": "answer-v2",
+            "op": "answer-v3",
             "allow": allow,
-            "wait": False,
         }
         if allow:
             payload.update(request_id=args.request_id, operation=args.operation)
@@ -5109,16 +5116,6 @@ def cmd_answer(args: argparse.Namespace) -> int:
             raise SubagentError(
                 f"could not connect to {record.provider} worker", "ECONNREFUSED"
             ) from exc
-        if (
-            result.get("raw_error") == "EBUSY"
-            and "waiting for a permission decision"
-            in str(result.get("error") or "")
-        ):
-            raise SubagentError(
-                "worker predates async permission answers; stop the worker "
-                f"with 'subagent stop {record.id}' and resend",
-                "ENOTSUP",
-            )
         record = load_session(record.id) or record
 
     if not result.get("ok") or not wait:
@@ -5296,7 +5293,8 @@ def _collect_wait_results(
 
     open_conns: dict[socket.socket, SessionRecord] = {}
     buffers: dict[socket.socket, bytearray] = {}
-    still_pending: list[SessionRecord] = []
+    # Running workers we could not subscribe to, and since when.
+    unreached: dict[str, tuple[SessionRecord, float]] = {}
 
     def close_all() -> None:
         for sock in list(open_conns):
@@ -5307,14 +5305,12 @@ def _collect_wait_results(
         open_conns.clear()
         buffers.clear()
 
-    def connect_waiter(rec: SessionRecord) -> bool:
+    def connect_waiter(rec: SessionRecord) -> None:
+        """Subscribe to rec's turn, or note its result or that this failed."""
+        sock_timeout = CLIENT_READ_TIMEOUT
         if deadline is not None:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return False
-            sock_timeout = min(CLIENT_READ_TIMEOUT, rem)
-        else:
-            sock_timeout = CLIENT_READ_TIMEOUT
+            remaining = deadline - time.monotonic()
+            sock_timeout = max(0.01, min(sock_timeout, remaining))
         exp_tid = expected_turn_ids.get(rec.id) if expected_turn_ids else None
         wait_req: dict[str, Any] = {"op": "wait"}
         if exp_tid:
@@ -5329,44 +5325,53 @@ def _collect_wait_results(
             conn.connect(str(socket_path(rec.id)))
             send_json_line(conn, wait_req)
             conn.setblocking(False)
-            open_conns[conn] = rec
-            buffers[conn] = bytearray()
-            return True
-        except socket.timeout:
-            conn.close()
-            return False
-        except OSError:
+        except OSError as exc:
             conn.close()
             settled = _saved_result_for_session(rec, expected_turn_id=exp_tid)
-            if settled is not None:
-                results[rec.id] = settled
-            else:
-                still_pending.append(rec)
-            return True
+            if settled is None:
+                if isinstance(exc, PermissionError):
+                    # Waiting does not help, for example in a sandbox.
+                    exc.filename = str(socket_path(rec.id))
+                    raise
+                unreached.setdefault(rec.id, (rec, time.monotonic()))
+                return
+            results[rec.id] = settled
+        else:
+            open_conns[conn] = rec
+            buffers[conn] = bytearray()
+        unreached.pop(rec.id, None)
 
     try:
-        for idx_b, rec in enumerate(busy_records):
-            if not connect_waiter(rec):
-                still_pending.extend(busy_records[idx_b:])
-                break
+        for rec in busy_records:
+            connect_waiter(rec)
             if rec.id in results and wait_any:
-                close_all()
                 return results, [], False
 
-        while open_conns:
+        while open_conns or unreached:
+            poll_wait = WAIT_RETRY_INTERVAL if unreached else 1.0
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                poll_wait = min(remaining, 1.0)
-            else:
-                poll_wait = 1.0
+                poll_wait = min(remaining, poll_wait)
             try:
                 readable, _, _ = select.select(
                     list(open_conns.keys()), [], [], poll_wait
                 )
             except InterruptedError:
                 continue
+
+            for rec, since in list(unreached.values()):
+                if time.monotonic() - since >= WORKER_UNREACHABLE_GRACE:
+                    raise SubagentError(
+                        f"the worker of {rec.id} is running but does not "
+                        f"accept requests; run 'subagent stop {rec.id}' to "
+                        "stop it",
+                        f"no connection for {WORKER_UNREACHABLE_GRACE:g}s",
+                    )
+                connect_waiter(rec)
+                if rec.id in results and wait_any:
+                    return results, [], False
 
             for conn in readable:
                 rec = open_conns[conn]
@@ -5416,8 +5421,9 @@ def _collect_wait_results(
                             rec, expected_turn_id=exp_tid
                         )
                     if parsed is None:
-                        if not connect_waiter(rec):
-                            still_pending.append(rec)
+                        # The worker hung up mid-turn. Reconnect after a pause,
+                        # not at once: it may keep doing that.
+                        unreached.setdefault(rec.id, (rec, time.monotonic()))
                         continue
                     results[rec.id] = parsed
 
@@ -5425,7 +5431,9 @@ def _collect_wait_results(
                         close_all()
                         return results, [], False
 
-        pending_recs = list(open_conns.values()) + still_pending
+        pending_recs = list(open_conns.values()) + [
+            rec for rec, _ in unreached.values()
+        ]
         return results, pending_recs, False
     except KeyboardInterrupt:
         close_all()
@@ -5605,7 +5613,7 @@ def _wait_for_sessions(
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
-    timeout = validate_timeout_arg(args.timeout)
+    timeout = args.timeout
     records: list[SessionRecord] = []
     seen: set[str] = set()
     for ref in args.ids:
@@ -5713,7 +5721,7 @@ def cmd_events(args: argparse.Namespace) -> int:
 
 def cmd_cancel(args: argparse.Namespace) -> int:
     record = resolve_session(args.id)
-    timeout = validate_timeout_arg(args.timeout) or DEFAULT_CANCEL_TIMEOUT
+    timeout = args.timeout or DEFAULT_CANCEL_TIMEOUT
     status, _ = worker_state(record.id)
     if status not in ("busy", "needs-permission"):
         if args.json:
@@ -6058,14 +6066,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
     else:
         raise SubagentError("provide session IDs or --all")
 
-    stopped = 0
+    stopped = stop_workers([rec.id for rec in targets])
     for rec in targets:
-        if stop_worker(rec.id):
+        if rec.id in stopped:
             print(f"Stopped {rec.id}")
-            stopped += 1
         elif not args.all:
             print(f"{rec.id} is already stopped.")
-    if args.all and stopped == 0:
+    if args.all and not stopped:
         print("No running subagent workers.")
     return 0
 
@@ -6076,7 +6083,7 @@ def cmd_attach(args: argparse.Namespace) -> int:
         raise SubagentError(
             f"saved working directory no longer exists: {record.cwd}"
         )
-    stop_worker(record.id)
+    stop_workers([record.id])
 
     spec = PROVIDER_SPECS.get(record.provider)
     if spec is None:
@@ -6097,11 +6104,12 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
-    for record in with_descendants(args.ids):
-        stop_worker(record.id)
+    records = with_descendants(args.ids)
+    stop_workers([record.id for record in records])
+    for record in records:
         with exclusive_lock(send_lock_path(record.id)):
             # A queued send may have revived the worker before we got the lock.
-            stop_worker(record.id, holding_send_lock=True)
+            stop_workers([record.id])
             session_path(record.id).unlink(missing_ok=True)
             log_path(record.id).unlink(missing_ok=True)
             sid_hint_path(record.id).unlink(missing_ok=True)
@@ -6111,6 +6119,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
             if worker_state(record.id, holding_send_lock=True)[0] == "stopped":
                 worker_lock_path(record.id).unlink(missing_ok=True)
                 turn_lock_path(record.id).unlink(missing_ok=True)
+            # Whoever is still queued on this file, or creates it anew, finds
+            # the session gone once it has the lock. So it does no harm that
+            # the two do not exclude each other.
+            send_lock_path(record.id).unlink(missing_ok=True)
         print(f"Removed {record.id}")
     return 0
 
@@ -6190,7 +6202,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_spawn.add_argument(
         "--timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "With --wait, maximum seconds to wait before returning exit code "
             f"{EXIT_TIMEOUT} (does not stop the worker)"
@@ -6198,12 +6210,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_spawn.add_argument(
         "--idle-timeout",
-        type=float,
+        type=positive_seconds,
         help="Idle seconds before background worker exits (default: 1800)",
     )
     p_spawn.add_argument(
         "--permission-timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "Seconds a paused turn waits for allow/deny before denying "
             "(default: $SUBAGENT_PERMISSION_TIMEOUT or 1800)"
@@ -6242,7 +6254,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_send.add_argument(
         "--timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "With --wait, maximum seconds to wait before returning exit code "
             f"{EXIT_TIMEOUT} (does not stop the worker)"
@@ -6250,12 +6262,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_send.add_argument(
         "--idle-timeout",
-        type=float,
+        type=positive_seconds,
         help="Idle seconds before revived worker exits (default: 1800)",
     )
     p_send.add_argument(
         "--permission-timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "Seconds a paused turn waits for allow/deny before denying "
             "(default: $SUBAGENT_PERMISSION_TIMEOUT or 1800)"
@@ -6278,7 +6290,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wait.add_argument(
         "--timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "Maximum seconds to wait before returning exit code "
             f"{EXIT_TIMEOUT} (does not stop running workers)"
@@ -6313,7 +6325,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_events.add_argument(
         "--timeout",
-        type=float,
+        type=positive_seconds,
         help=(
             "With --follow, maximum seconds to follow before returning exit "
             f"code {EXIT_TIMEOUT} (does not stop the worker)"
@@ -6328,7 +6340,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("id", help="Session ID or name")
     p_cancel.add_argument(
         "--timeout",
-        type=float,
+        type=positive_seconds,
         help=f"Seconds to wait for cancellation (default: {DEFAULT_CANCEL_TIMEOUT:g})",
     )
     p_cancel.add_argument(
@@ -6460,7 +6472,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p_answer.add_argument(
             "--timeout",
-            type=float,
+            type=positive_seconds,
             help=(
                 "With --wait, maximum seconds to wait before returning exit "
                 f"code {EXIT_TIMEOUT} (does not stop the worker)"
@@ -6480,7 +6492,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--effort")
     p_worker.add_argument("--native-session-id")
     p_worker.add_argument(
-        "--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT
+        "--idle-timeout", type=positive_seconds, default=DEFAULT_IDLE_TIMEOUT
     )
     p_worker.set_defaults(func=run_worker_main)
 
@@ -6517,18 +6529,19 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def describe_os_error(exc: OSError) -> SubagentError:
+    # Some errors, such as "AF_UNIX path too long", have only a message.
     code = errno.errorcode.get(exc.errno or 0, str(exc.errno))
-    where = f" {exc.filename}" if exc.filename else ""
+    reason = exc.strerror or str(exc.args[0] if exc.args else exc)
     if exc.errno in (errno.EPERM, errno.EACCES):
         return SubagentError(
-            f"not allowed to access{where}. If an agent ran subagent inside its "
-            "sandbox, run subagent as its own command (not chained with ;, &&, "
-            "| or a loop) so the sandbox exemption for subagent applies",
-            f"{code}: {exc.strerror}",
+            f"not allowed to access {exc.filename or 'a file or process'}. If an "
+            "agent ran subagent inside its sandbox, run subagent as its own "
+            "command (not chained with ;, &&, | or a loop) so the sandbox "
+            "exemption for subagent applies",
+            f"{code}: {reason}",
         )
-    return SubagentError(
-        f"system error{(' on' + where) if where else ''}: {exc.strerror}", code
-    )
+    where = f" on {exc.filename}" if exc.filename else ""
+    return SubagentError(f"system error{where}: {reason}", code)
 
 
 if __name__ == "__main__":

@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -44,6 +47,7 @@ FAKE_ACP_SCRIPT = r'''#!/usr/bin/env python3
 import json
 import os
 import select
+import signal
 import sys
 import time
 
@@ -218,6 +222,24 @@ def run_prompt(req_id, prompt_text):
             stdin=_sp.DEVNULL,
             stderr=_sp.DEVNULL,
         )
+        sys.exit(2)
+
+    if "HANG" in prompt_text:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
+
+    if "PARTIAL_FAIL" in prompt_text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "half an answer"},
+                },
+            },
+        })
         sys.exit(2)
 
     if "PERM_OVERLAP" in prompt_text:
@@ -644,6 +666,10 @@ class SubagentTestBase(unittest.TestCase):
             if time.monotonic() >= deadline:
                 self.fail("condition not met in time")
             time.sleep(0.05)
+
+    def statuses(self) -> dict[str, str]:
+        listed = self.run_cli(["list", "--json"], check=True)
+        return {r["name"]: r["status"] for r in json.loads(listed.stdout)}
 
     def read_traces(self) -> list[dict]:
         if not self.trace_file.exists():
@@ -1264,12 +1290,207 @@ class AsyncAndControlTests(SubagentTestBase):
         )
         d3 = json.loads(r3.stdout)
         self.assertEqual(d3["model"], "sonnet")
+
+    def test_failed_turn_prints_partial_response(self) -> None:
+        # A failed first turn removes the session, so there is no header.
+        first = self.run_cli(["spawn", "-w", "claude", "PARTIAL_FAIL"])
+        self.assertEqual(first.returncode, 1)
+        self.assertEqual(first.stdout, "half an answer\n")
+
+        self.run_cli(["spawn", "-w", "claude", "--name", "pf", "ok"], check=True)
+        later = self.run_cli(["send", "-w", "pf", "PARTIAL_FAIL"])
+        self.assertEqual(later.returncode, 1)
+        self.assertIn("error:", later.stderr)
+        self.assertIn("status=failed", later.stdout)
+        self.assertIn("half an answer", later.stdout)
+
+    def test_rm_leaves_no_session_files(self) -> None:
+        r = self.run_cli(["spawn", "-w", "claude", "--json", "hi"], check=True)
+        session = json.loads(r.stdout)["id"]
+        self.run_cli(["rm", session], check=True)
+        self.assertEqual(list(self.state_dir.rglob(f"{session}*")), [])
+
+    def test_duration_flags_reject_senseless_values(self) -> None:
+        for flag in ("--timeout", "--idle-timeout", "--permission-timeout"):
+            for value in ("nan", "inf", "0", "-1", "soon"):
+                with self.subTest(flag=flag, value=value):
+                    r = self.run_cli(
+                        ["spawn", "-w", "claude", f"{flag}={value}", "hi"]
+                    )
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn("positive, finite number", r.stderr)
+        self.assertEqual(self.statuses(), {})
+
+
+class NestedSessionTests(SubagentTestBase):
+    def spawn_nested(self, names: list[str], *args: str) -> None:
+        """Spawn a session per name, each one inside the session before it."""
+        parent = ""
+        for name in names:
+            r = self.run_cli(
+                ["spawn", "claude", "--name", name, "--json", *args],
+                extra_env={"SUBAGENT_PARENT": parent},
+                check=True,
+            )
+            parent = json.loads(r.stdout)["id"]
+
+    def test_idle_exit_waits_for_busy_descendant(self) -> None:
+        r = self.run_cli(
+            ["spawn", "-w", "claude", "--name", "p", "--idle-timeout", "0.5",
+             "--json", "hi"],
+            check=True,
+        )
+        self.run_cli(
+            ["spawn", "claude", "--name", "c", "SLOW:2.5"],
+            extra_env={"SUBAGENT_PARENT": json.loads(r.stdout)["id"]},
+            check=True,
+        )
+        w = self.run_cli(["wait", "c", "--json"], check=True)
+        self.assertIn("done:SLOW:2.5", json.loads(w.stdout)["response"])
+        # Once nothing is busy, the parent idles out and stops the child.
+        self.wait_until(
+            lambda: self.statuses() == {"p": "stopped", "c": "stopped"}
+        )
+
+    def test_stop_shares_one_grace_period(self) -> None:
+        # These providers ignore SIGTERM, so closing each takes
+        # CHILD_STOP_GRACE.
+        names = ["a", "b", "c"]
+        self.spawn_nested(names, "HANG")
+        self.wait_until(
+            lambda: sum(
+                t.get("method") == "session/prompt" for t in self.read_traces()
+            ) == len(names)
+        )
+        start = time.monotonic()
+        self.run_cli(["stop", "a"], check=True)
+        self.assertLess(
+            time.monotonic() - start, 2 * subagent.CHILD_STOP_GRACE
+        )
+        self.assertEqual(self.statuses(), dict.fromkeys(names, "stopped"))
+        for pid in {t["pid"] for t in self.read_traces()}:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
 class InternalsTests(SubagentTestBase):
     def setUp(self) -> None:
         super().setUp()
         patcher = mock.patch.dict(os.environ, self.base_env())
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def hold_lock(self, path: Path, mode: int = fcntl.LOCK_EX) -> int:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, mode)
+        return fd
+
+    def busy_session(self):
+        """A session whose worker looks busy but has no socket yet."""
+        record = subagent.SessionRecord.from_dict(
+            {
+                **dict.fromkeys(
+                    f.name for f in subagent.fields(subagent.SessionRecord)
+                ),
+                "id": "claude-fake",
+                "provider": "claude",
+                "cwd": str(self.work_dir),
+                "turns": 1,
+            }
+        )
+        for path in (
+            subagent.worker_lock_path(record.id),
+            subagent.turn_lock_path(record.id),
+        ):
+            self.addCleanup(os.close, self.hold_lock(path))
+        return record
+
+    def answer_once(self, record, reply: dict, delay: float = 0.0) -> None:
+        """Serve one request on the session's socket after a delay."""
+
+        def serve() -> None:
+            time.sleep(delay)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(subagent.socket_path(record.id)))
+                srv.listen(1)
+                conn, _ = srv.accept()
+                with conn:
+                    subagent.recv_json_line(conn)
+                    subagent.send_json_line(conn, reply)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5.0)
+
+    def test_event_seq_continues_after_long_event(self) -> None:
+        path = subagent.events_path("s")
+        self.assertEqual(subagent._last_event_seq("s"), 0)
+        subagent.append_event_line("s", {"seq": 1})
+        subagent.append_event_line("s", {"seq": 2, "text": "x" * 100_000})
+        self.assertEqual(subagent._last_event_seq("s"), 2)
+        # A worker killed while writing leaves an incomplete line.
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write('{"seq": 3, "text": "' + "y" * 20_000)
+        self.assertEqual(subagent._last_event_seq("s"), 2)
+
+    def test_lock_probes_are_not_mistaken_for_holders(self) -> None:
+        path = self.root / "some.lock"
+        probe = self.hold_lock(path, fcntl.LOCK_SH)
+        self.assertFalse(subagent._is_lock_held(path)[0])
+        fd = os.open(path, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(subagent.flock_past_probes(fd))
+        timer = threading.Timer(0.1, os.close, [probe])
+        timer.start()
+        self.assertTrue(subagent.flock_past_probes(fd))
+        self.assertTrue(subagent._is_lock_held(path)[0])
+
+    def test_wait_without_deadline_retries_then_gives_up(self) -> None:
+        record = self.busy_session()
+        with (
+            mock.patch.object(subagent, "WORKER_UNREACHABLE_GRACE", 0.5),
+            mock.patch.object(
+                subagent, "socket_path", wraps=subagent.socket_path
+            ) as attempts,
+            self.assertRaisesRegex(subagent.SubagentError, "claude-fake"),
+        ):
+            subagent._collect_wait_results(
+                [record], wait_any=False, deadline=None
+            )
+        self.assertLess(attempts.call_count, 10)
+
+        self.answer_once(record, {"ok": True, "status": "completed"}, 0.3)
+        results, pending, _ = subagent._collect_wait_results(
+            [record], wait_any=False, deadline=None
+        )
+        self.assertEqual(results[record.id]["status"], "completed")
+        self.assertEqual(pending, [])
+
+    def test_worker_of_other_version_gets_readable_error(self) -> None:
+        record = self.busy_session()
+        self.answer_once(
+            record, {"ok": False, "error": "unsupported worker request: x"}
+        )
+        self.wait_until(subagent.socket_path(record.id).exists)
+        with self.assertRaisesRegex(
+            subagent.SubagentError, "subagent stop claude-fake"
+        ):
+            subagent.query_worker(record.id, {"op": "x"})
+
+    def test_socket_bind_error_names_the_socket(self) -> None:
+        # Too long even for the fallback in the temp dir, which must exist to be
+        # used.
+        long_tmp = self.root / ("t" * 100)
+        long_tmp.mkdir()
+        r = self.run_cli(
+            ["_worker", "--id", "x", "--provider", "claude", "--cwd", "."],
+            extra_env={
+                "SUBAGENT_STATE_DIR": str(self.root / ("s" * 100)),
+                "TMPDIR": str(long_tmp),
+            },
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(".sock", r.stderr)
 
     def fake_npm(self, body: str) -> dict[str, str]:
         npm = self.bin_dir / "npm"
