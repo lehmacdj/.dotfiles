@@ -80,25 +80,25 @@ fmt_k() { printf '%dk' $(( (${1:-0} + 500) / 1000 )); }
 ctx=""
 if (( ctx_size > 0 )); then
   if [[ -n "$ctx_pct" ]]; then
-    ctx_pct="$(LC_NUMERIC=C printf '%.0f' "$ctx_pct")"
+    ctx_pct="$(LC_ALL=C printf '%.0f' "$ctx_pct")"
   else
     ctx_pct=$(( ctx_used * 100 / ctx_size ))
   fi
   ctx="$(color_for "$ctx_pct")$(fmt_k "$ctx_used")/$(fmt_k "$ctx_size") ${ctx_pct}%${reset}"
 elif [[ -n "$ctx_pct" ]]; then
-  ctx_pct="$(LC_NUMERIC=C printf '%.0f' "$ctx_pct")"
+  ctx_pct="$(LC_ALL=C printf '%.0f' "$ctx_pct")"
   ctx="$(color_for "$ctx_pct")${ctx_pct}%${reset}"
 fi
 
 # --- usage limits (the data behind /usage) ---------------------------------
 five_seg=""
 if [[ -n "$five" ]]; then
-  p="$(LC_NUMERIC=C printf '%.0f' "$five")"
+  p="$(LC_ALL=C printf '%.0f' "$five")"
   five_seg="$(color_for "$p")5h ${p}% used${reset}"
 fi
 seven_seg=""
 if [[ -n "$seven" ]]; then
-  p="$(LC_NUMERIC=C printf '%.0f' "$seven")"
+  p="$(LC_ALL=C printf '%.0f' "$seven")"
   seven_seg="$(color_for "$p")7d ${p}% used${reset}"
 fi
 
