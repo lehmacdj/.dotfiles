@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -1539,6 +1541,27 @@ for arg in args:
             package.write_text('{"version": "999.0.0"}')
         self.assertEqual(set(update()["previous"].values()), {"999.0.0"})
         self.assertEqual(update()["current"], pins)
+
+    def test_failed_install_falls_back_to_installed_adapter(self) -> None:
+        env = self.fake_npm("raise SystemExit('offline')")
+        (self.bin_dir / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.bin_dir / "claude").chmod(0o755)
+        env["SUBAGENT_ACP_BIN_CLAUDE"] = ""
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaisesRegex(subagent.SubagentError, "npm"):
+                subagent.resolve_acp_command("claude")
+
+            spec = subagent.PROVIDER_SPECS["claude"]
+            adapter = subagent.adapter_bin_path(spec)
+            adapter.parent.mkdir(parents=True)
+            adapter.touch()
+            [command, *_], _ = subagent.resolve_acp_command("claude")
+        self.assertEqual(Path(command), adapter.resolve())
+        self.assertIn("offline", stderr.getvalue())
 
     def test_npm_timeout_kills_its_children(self) -> None:
         pid_file = self.root / "npm-child.pid"

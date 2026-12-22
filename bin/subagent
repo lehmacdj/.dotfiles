@@ -1092,7 +1092,24 @@ def resolve_acp_command(
 
     if install and not pinned_adapters_installed():
         print("Installing ACP adapters...", file=sys.stderr, flush=True)
-        install_acp_adapters()
+        try:
+            install_acp_adapters()
+        except SubagentError as exc:
+            # The pins are for reproducibility, so an older adapter is better
+            # than no provider at all, e.g. while offline.
+            if not adapter_bin_path(
+                spec, acp_current_link().resolve()
+            ).is_file():
+                raise
+            installed = read_installed_versions(acp_current_link())
+            print(
+                f"{exc.format_text().replace('error:', 'warning:', 1)}; "
+                f"using the installed {spec.acp_bin} "
+                f"{installed.get(spec.acp_bin, '(unknown version)')} instead "
+                f"of {spec.acp_version}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     current_dir = acp_current_link().resolve()
     resolved_bin = adapter_bin_path(spec, current_dir)
