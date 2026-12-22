@@ -26,8 +26,10 @@ venv
 # I give coding agents
 .env
 
-# claude code
-**/.claude
+# claude code: only local state, so that repos can share the rest of .claude
+**/.claude/settings.local.json
+**/.claude/.cc-writes
+**/.claude/worktrees
 **/CLAUDE.local.md
 
 **/tmp~
@@ -35,5 +37,3 @@ tmp
 
 # kotlin language server produces this
 kls_database.db
-
-**/.claude/settings.local.json
