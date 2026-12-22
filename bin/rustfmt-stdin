@@ -14,7 +14,7 @@ set -euo pipefail
 
 edition_of() {
   local dir=$1 root='' ed=''
-  while [[ $dir != . && $dir != / ]]; do
+  while true; do
     if [[ -f $dir/Cargo.toml ]]; then
       ed=$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' \
         "$dir/Cargo.toml" | head -1)
@@ -23,6 +23,8 @@ edition_of() {
       # and keep walking up.
       grep -q '^\[workspace' "$dir/Cargo.toml" && root=$dir
     fi
+    # checked only now so that ./Cargo.toml is looked at too
+    [[ $dir == . || $dir == / ]] && break
     dir=$(dirname "$dir")
   done
   if [[ -n $root ]]; then
