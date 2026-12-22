@@ -23,5 +23,9 @@ Brewfile.lock.json
 # this seems to have some keys in it and probably doesn't want to be public
 git.symconfig/gh.symconfig/hosts.yml
 
+# `rex terminfo setup` writes these; they list this machine's ssh hosts
+rex.symconfig/ssh_config
+rex.symconfig/terminfo-hosts
+
 # jj per-repo config (jj 0.46+): keyed by local repo paths, machine-specific
 jj.symconfig/repos/
