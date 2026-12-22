@@ -44,6 +44,7 @@ brew 'shellcheck'
 brew 'python'
 brew 'uv' # merge Codex preferences into an existing config
 brew 'node'
+brew 'tree-sitter-cli' # nvim-treesitter builds its parsers with it
 
 # Completion
 brew 'bash-completion'

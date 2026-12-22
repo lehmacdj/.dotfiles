@@ -69,24 +69,40 @@ Plug 'nvim-lua/plenary.nvim'
 Plug 'nvim-treesitter/nvim-treesitter', { 'do': ':TSUpdate' }
 let s:treesitter_setup =<< trim EOF
   local languages = { 'bash', 'java', 'json', 'kotlin', 'lua', 'markdown', 'python', 'rust', 'swift', 'yaml' }
+  -- only used inside of other languages, so they don't need the autocmd below
+  local injected_languages = { 'comment', 'haskell', 'markdown_inline' }
 
-  -- Add nvim-treesitter's bundled queries to runtimepath so that
-  -- treesitter injections (e.g. YAML in markdown frontmatter) can
-  -- find highlight queries for languages without Neovim builtins.
-  local ts_runtime = vim.fs.joinpath(
-    vim.fn.stdpath('config'),
-    'plugged', 'nvim-treesitter', 'runtime')
-  if not vim.list_contains(vim.opt.rtp:get(), ts_runtime) then
-    vim.opt.rtp:prepend(ts_runtime)
-  end
+  -- Upstream's markdown_inline is generated without support for [[wiki links]],
+  -- which after/queries/markdown_inline/highlights.scm needs. The fork differs
+  -- from upstream only by one commit that enables them. To upgrade:
+  --   cd ~/src/github/tree-sitter-grammars/tree-sitter-markdown
+  --   jj git fetch --remote origin
+  --   # onto the revision in nvim-treesitter's lua/nvim-treesitter/parsers.lua
+  --   jj rebase -r wiki-link -d <revision> && jj edit wiki-link
+  --   # conflicts in src/ don't matter, this regenerates it
+  --   (cd tree-sitter-markdown-inline && tree-sitter generate)
+  --   jj git push -b wiki-link
+  -- then update the revision here and run :TSUpdate.
+  vim.api.nvim_create_autocmd('User', {
+    group = vim.api.nvim_create_augroup('MyTreesitterParsers', { clear = true }),
+    pattern = 'TSUpdate',
+    callback = function()
+      local info = require('nvim-treesitter.parsers').markdown_inline.install_info
+      info.url = 'https://github.com/lehmacdj/tree-sitter-markdown'
+      info.revision = 'a1f685da51187373b006e67877e597624ab0575b'
+    end,
+  })
 
-  local ts_parser_dir = vim.fn.stdpath('data') .. '/site'
-  if not vim.list_contains(vim.opt.rtp:get(), ts_parser_dir) then
-    vim.opt.rtp:prepend(ts_parser_dir)
-  end
+  -- install_dir is prepended to the runtimepath, so these parsers and their
+  -- queries win over the ones bundled with Neovim
   require('nvim-treesitter').setup {
-    parser_install_dir = ts_parser_dir,
+    install_dir = vim.fn.stdpath('data') .. '/site',
   }
+  -- only installs what is missing; :TSUpdate (also run by :PlugUpdate) upgrades
+  if vim.fn.executable('tree-sitter') == 1 then
+    require('nvim-treesitter').install(
+      vim.list_extend(vim.list_slice(languages), injected_languages))
+  end
 
   local group = vim.api.nvim_create_augroup('MyTreesitterFeatures', { clear = true })
   vim.api.nvim_create_autocmd('FileType', {
