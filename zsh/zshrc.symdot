@@ -37,6 +37,8 @@ if zstat -H _zcomp_st -- "$_zcompdump" 2>/dev/null \
   compinit -C -d "$_zcompdump"
 else
   compinit -i -d "$_zcompdump"
+  # compinit doesn't rewrite an unchanged dump, so mark it as checked just now
+  touch "$_zcompdump"
   zcompile "$_zcompdump" 2>/dev/null
 fi
 unset _zcomp_dir _zcompdump _zcomp_st
