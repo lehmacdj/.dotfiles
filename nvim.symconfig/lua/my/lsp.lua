@@ -19,15 +19,15 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
     vim.api.nvim_buf_set_keymap(bufnr, mode, keys, map, {noremap=true, silent=true})
   end
 
-  -- Runs command on event in this buffer only. Clears the group's existing
+  -- Runs callback on event in this buffer only. Clears the group's existing
   -- autocmds for the buffer, because several servers can attach to it.
-  local function buf_set_autocmd(group, event, command)
+  local function buf_set_autocmd(group, event, callback)
     vim.api.nvim_create_augroup(group, { clear = false })
     vim.api.nvim_clear_autocmds { group = group, buffer = bufnr }
     vim.api.nvim_create_autocmd(event, {
       group = group,
       buffer = bufnr,
-      command = command,
+      callback = callback,
     })
   end
 
@@ -45,7 +45,14 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
   buf_set_autocmd(
     'LspDiagnostics',
     'CursorHold',
-    'silent! lua vim.diagnostic.open_float { scope = "cursor", focus = false }'
+    function()
+      -- opening a float closes the previous one, so this would replace the
+      -- hover (K) or signature help that is still open
+      local float = vim.b[bufnr].lsp_floating_preview
+      if not (float and vim.api.nvim_win_is_valid(float)) then
+        vim.diagnostic.open_float { scope = 'cursor', focus = false }
+      end
+    end
   )
 
   -- maybe worth learning to use gra from lsp-defaults instead?
@@ -58,7 +65,7 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
     buf_set_autocmd(
       'LspFormatting',
       'BufWritePre',
-      "lua require('my.lsp').guarded_autoformat()"
+      function() mod.guarded_autoformat() end
     )
   end
 end end
