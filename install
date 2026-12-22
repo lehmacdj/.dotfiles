@@ -267,6 +267,15 @@ else
     log 0 "uv is not installed; skipping the Codex config"
 fi
 
+# Rex's agent skill is a stub that Rex keeps up to date itself, so it isn't in
+# llm/skills. This also adds Rex's hooks to the Claude Code and Codex configs
+# linked above, which are committed.
+if command -v rex >/dev/null 2>&1; then
+    rex skill setup
+else
+    log 0 "rex is not on PATH; skipping its agent skill"
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
     log 0 "python3 is not installed; skipping Antigravity config and MCP servers"
     exit 0
