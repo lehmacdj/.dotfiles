@@ -6,11 +6,14 @@ Configuration files are stored with a suffix that tells the `install` script whe
 - `<file>.symconfig` => `~/.config/<file>`
 - `<file>.symclaude` / `.symcodex` / `.symgemini` / `.symagy` => `~/.claude/` / `~/.codex/` / `~/.gemini/` / `~/.gemini/antigravity-cli/`
 
+These are the common ones; grep `install` for `linkfiles` to see all of them.
 Files may be in any subdirectory of the repo; this is used to organize config files.
 
-After adding, renaming, or moving any `.sym*` file, run `./install` to create
-the symlinks — don't hand-create them with `ln`. `install` is idempotent (skips
-already-correct links) and a plain run does not touch Homebrew (that's `--all`).
+After adding, renaming, moving, or removing any `.sym*` file, run `./install` to
+update the symlinks — don't hand-create them with `ln`. `install` is idempotent.
+Roughly, a plain run also removes stale links, sets macOS keybindings, and merges
+agent configs that can't be symlinked (Codex, Antigravity, MCP servers); it does
+not touch Homebrew (that's `--all`).
 
 ## Scripts
 `bin/` is on `PATH`: an executable placed there is available as a command

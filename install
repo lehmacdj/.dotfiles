@@ -32,9 +32,8 @@ elif [ "$(uname)" == "Linux" ]; then
     export LINUX=1
 fi
 
-# represents the number of features to install
-# 2 := default, 3 := all
-features=2
+# set to install packages etc. in addition to configuration
+all=
 
 # the verbosity of the program
 # 0 := info/default, 1 := debug, 2 := verbose, 3 := trace (set -x)
@@ -45,7 +44,7 @@ for arg; do
         --update-symlinks)
             update_symlinks=1;;
         --all)
-            features=3;;
+            all=1;;
         --overwrite)
             overwrite=1;;
         --verbose|-v)
@@ -60,7 +59,7 @@ for arg; do
             usage_info
             exit 0;;
         *)
-            echo "invalid option"
+            echo "invalid option: $arg"
             usage_info
             exit 1;;
     esac
@@ -114,97 +113,101 @@ function linkfiles () {
     done
 }
 
-function prune_skill_links () {
-    local source_dir="$DOTFILES/llm/skills"
-    [ -d "$source_dir" ] && [ -x "$source_dir" ] || return 0
-
-    local skill_dir link expected
-    for skill_dir in "$@"; do
-        for link in "$skill_dir"/*; do
-            [ -L "$link" ] || continue
-            expected="$source_dir/${link##*/}"
-            [ ! -e "$expected" ] && [ ! -L "$expected" ] || continue
-            # The final dot prevents command substitution from trimming newlines.
-            [ "$(readlink -n "$link" && printf '.')" = "$expected." ] || continue
-            if rm "$link"; then
-                log 0 "Removed stale skill symlink $link"
-            fi
-        done
+# remove symlinks directly inside the given directories that point at something
+# in this repo that no longer exists, i.e. leftovers of removed/renamed files
+function prune_stale_links () {
+    local dir link
+    for dir in "$@"; do
+        [ -d "$dir" ] || continue
+        while IFS= read -r -d '' link; do
+            [ ! -e "$link" ] || continue
+            case "$(readlink "$link")" in
+                "$DOTFILES"/*)
+                    rm "$link" && log 0 "Removed stale symlink $link";;
+            esac
+        done < <(find -H "$dir" -mindepth 1 -maxdepth 1 -type l -print0)
     done
 }
 
-if [ "$features" -ge 1 ]; then
-    log 1 ""
-    log 0 "Creating symlinks..."
+log 1 ""
+log 0 "Creating symlinks..."
 
-    function symdot_mapper { echo "$HOME/.$1"; }
-    # Symlink files to be symlinked to every platform
-    linkfiles "" ".symdot" 5 "symdot_mapper"
-    # Symlink OS X specific files
-    [ -n "$DARWIN" ] && linkfiles "" ".symdot.osx" 5 "symdot_mapper"
+# xcode configuration files are stored under this directory
+xcode_userdata_path="$HOME/Library/Developer/Xcode/UserData"
 
-    # Make sure XDG_CONFIG_HOME exists
-    mkdir -p "$HOME/.config"
-    function config_mapper { echo "$HOME/.config/$1"; }
-    # symlink files that should go in xdg_config_home
-    linkfiles "" ".symconfig" 5 "config_mapper"
+# Every directory that is linked into below. This has to come first: a stale
+# link would block creating a new link of the same name.
+prune_stale_links "$HOME" "$HOME/.config" "$HOME/.ghcup" \
+    "$HOME/.claude" "$HOME/.claude/skills" \
+    "$HOME/.codex" "$HOME/.codex/rules" "$HOME/.codex/skills" \
+    "$HOME/.gemini" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/skills" \
+    "$xcode_userdata_path"
 
-    # special purpose needed for .ghcup/config.yml file
-    mkdir -p "$HOME/.ghcup"
-    function ghcup_mapper { echo "$HOME/.ghcup/$1"; }
-    linkfiles "" ".symghcup" 5 "ghcup_mapper"
+function symdot_mapper { echo "$HOME/.$1"; }
+# Symlink files to be symlinked to every platform
+linkfiles "" ".symdot" 5 "symdot_mapper"
+# Symlink OS X specific files
+[ -n "$DARWIN" ] && linkfiles "" ".symdot.osx" 5 "symdot_mapper"
 
-    # special purpose needed for .claude/CLAUDE.md file
-    mkdir -p "$HOME/.claude"
-    function claude_mapper { echo "$HOME/.claude/$1"; }
-    linkfiles "" ".symclaude" 5 "claude_mapper"
+# Make sure XDG_CONFIG_HOME exists
+mkdir -p "$HOME/.config"
+function config_mapper { echo "$HOME/.config/$1"; }
+# symlink files that should go in xdg_config_home
+linkfiles "" ".symconfig" 5 "config_mapper"
 
-    # codex configuration files
-    mkdir -p "$HOME/.codex"
-    function codex_mapper { echo "$HOME/.codex/$1"; }
-    linkfiles "" ".symcodex" 5 "codex_mapper"
+# special purpose needed for .ghcup/config.yml file
+mkdir -p "$HOME/.ghcup"
+function ghcup_mapper { echo "$HOME/.ghcup/$1"; }
+linkfiles "" ".symghcup" 5 "ghcup_mapper"
 
-    # codex execpolicy rules
-    mkdir -p "$HOME/.codex/rules"
-    function codex_rules_mapper { echo "$HOME/.codex/rules/$1"; }
-    linkfiles "/llm/codex-rules" "" 1 "codex_rules_mapper" -type f -name "*.rules"
+# special purpose needed for .claude/CLAUDE.md file
+mkdir -p "$HOME/.claude"
+function claude_mapper { echo "$HOME/.claude/$1"; }
+linkfiles "" ".symclaude" 5 "claude_mapper"
 
-    # gemini configuration files
-    mkdir -p "$HOME/.gemini"
-    function gemini_mapper { echo "$HOME/.gemini/$1"; }
-    linkfiles "" ".symgemini" 5 "gemini_mapper"
+# codex configuration files
+mkdir -p "$HOME/.codex"
+function codex_mapper { echo "$HOME/.codex/$1"; }
+linkfiles "" ".symcodex" 5 "codex_mapper"
 
-    # antigravity-cli (agy) configuration files
-    mkdir -p "$HOME/.gemini/antigravity-cli"
-    function agy_mapper { echo "$HOME/.gemini/antigravity-cli/$1"; }
-    linkfiles "" ".symagy" 5 "agy_mapper"
+# codex execpolicy rules
+mkdir -p "$HOME/.codex/rules"
+function codex_rules_mapper { echo "$HOME/.codex/rules/$1"; }
+linkfiles "/llm/codex-rules" "" 1 "codex_rules_mapper" -type f -name "*.rules"
 
-    # agent skills → all 3 agent skill dirs. Skills carry no suffix and live
-    # only in llm/skills/: llm/ is the Cowork plugin root, so that is the
-    # directory the plugin scans, and a plugin skill's command name comes from
-    # its directory name. An empty suffix matches every entry at depth 1, so
-    # restrict to non-hidden directories: stray files (.DS_Store) aren't skills.
-    mkdir -p "$HOME/.claude/skills" \
-             "$HOME/.codex/skills" \
-             "$HOME/.gemini/skills"
-    prune_skill_links "$HOME/.claude/skills" \
-                      "$HOME/.codex/skills" \
-                      "$HOME/.gemini/skills"
-    function claude_skill_mapper { echo "$HOME/.claude/skills/$1"; }
-    function codex_skill_mapper { echo "$HOME/.codex/skills/$1"; }
-    function gemini_skill_mapper { echo "$HOME/.gemini/skills/$1"; }
-    skill_dirs=(-type d ! -name ".*")
-    linkfiles "/llm/skills" "" 1 "claude_skill_mapper" "${skill_dirs[@]}"
-    linkfiles "/llm/skills" "" 1 "codex_skill_mapper" "${skill_dirs[@]}"
-    linkfiles "/llm/skills" "" 1 "gemini_skill_mapper" "${skill_dirs[@]}"
+# gemini configuration files
+mkdir -p "$HOME/.gemini"
+function gemini_mapper { echo "$HOME/.gemini/$1"; }
+linkfiles "" ".symgemini" 5 "gemini_mapper"
 
-    # xcode configuration files are stored under this directory
-    xcode_userdata_path="$HOME/Library/Developer/Xcode/UserData"
-    function xcode_userdata_mapper { echo "$xcode_userdata_path/$1"; }
-    [ -n "$DARWIN" ] && linkfiles "" ".sym-xcodeuserdata" 5 "xcode_userdata_mapper"
+# antigravity-cli (agy) configuration files
+mkdir -p "$HOME/.gemini/antigravity-cli"
+function agy_mapper { echo "$HOME/.gemini/antigravity-cli/$1"; }
+linkfiles "" ".symagy" 5 "agy_mapper"
+
+# agent skills → all 3 agent skill dirs. Skills carry no suffix and live
+# only in llm/skills/: llm/ is the Cowork plugin root, so that is the
+# directory the plugin scans, and a plugin skill's command name comes from
+# its directory name. An empty suffix matches every entry at depth 1, so
+# restrict to non-hidden directories: stray files (.DS_Store) aren't skills.
+mkdir -p "$HOME/.claude/skills" \
+         "$HOME/.codex/skills" \
+         "$HOME/.gemini/skills"
+function claude_skill_mapper { echo "$HOME/.claude/skills/$1"; }
+function codex_skill_mapper { echo "$HOME/.codex/skills/$1"; }
+function gemini_skill_mapper { echo "$HOME/.gemini/skills/$1"; }
+skill_dirs=(-type d ! -name ".*")
+linkfiles "/llm/skills" "" 1 "claude_skill_mapper" "${skill_dirs[@]}"
+linkfiles "/llm/skills" "" 1 "codex_skill_mapper" "${skill_dirs[@]}"
+linkfiles "/llm/skills" "" 1 "gemini_skill_mapper" "${skill_dirs[@]}"
+
+function xcode_userdata_mapper { echo "$xcode_userdata_path/$1"; }
+if [ -n "$DARWIN" ]; then
+    mkdir -p "$xcode_userdata_path"
+    linkfiles "" ".sym-xcodeuserdata" 5 "xcode_userdata_mapper"
 fi
 
-if [ -n "$DARWIN" ] && [ "$features" -ge 2 ]; then
+if [ -n "$DARWIN" ]; then
     log 1 ""
     log 0 "Setting up macOS system keybindings"
 
@@ -223,7 +226,7 @@ if [ -f "$DOTFILES/.gitmodules" ]; then
     fi
 fi
 
-if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
+if [ -n "$DARWIN" ] && [ -n "$all" ]; then
     # Install homebrew and brew everything in Brewfile
 
     log 1 ""
@@ -251,20 +254,21 @@ if [ -n "$DARWIN" ] && [ "$features" -ge 3 ]; then
         log 0 "Installing subagent ACP adapters..."
         "$DOTFILES/bin/subagent" update
     fi
-
-    # allow unsigned qlgenerators to be used
-    # workaround documented/taken from here: https://github.com/whomwah/qlstephen#readme
-    if compgen -G "$HOME/Library/QuickLook/*.qlgenerator" > /dev/null; then
-        xattr -cr ~/Library/QuickLook/*.qlgenerator
-        qlmanage -r
-        qlmanage -r cache
-    fi
 fi
 
 # Codex shares config.toml with machine-specific state. The merge also resolves
 # the path to the custom statusline provider in this checkout.
-codex_config="$HOME/.codex/config.toml"
-uv run --script "$DOTFILES/llm/install-codex-config.py" "$codex_config"
+if command -v uv >/dev/null 2>&1; then
+    uv run --script "$DOTFILES/llm/install-codex-config.py" \
+        "$HOME/.codex/config.toml"
+else
+    log 0 "uv is not installed; skipping the Codex config"
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    log 0 "python3 is not installed; skipping Antigravity config and MCP servers"
+    exit 0
+fi
 
 # Antigravity CLI mixes preferences with local state (trustedWorkspaces) and
 # rewrites settings.json atomically; its sandbox also blocks symlink targets of
