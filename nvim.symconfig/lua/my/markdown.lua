@@ -85,9 +85,7 @@ local function count_words(lines)
     local tl = line:match('^%s*~~~+')
     if fence == nil and (bt or tl) then
       fence = bt and '`' or '~'
-    elseif fence == '`' and bt then
-      fence = nil
-    elseif fence == '~' and tl then
+    elseif (fence == '`' and bt) or (fence == '~' and tl) then
       fence = nil
     elseif fence == nil then
       -- strip image alt text: ![alt text](url) -> ![](url)

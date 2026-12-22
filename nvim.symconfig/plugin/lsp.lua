@@ -34,7 +34,6 @@ lsp.enable('sourcekit', {
 lsp.enable('purescriptls')
 
 lsp.enable('wiki_language_server', {
-  cmd = { 'wiki', 'language-server' },
   settings = {
     ['wiki-language-server'] = {
       -- features that only make sense for notes (transcluding the H1 into the

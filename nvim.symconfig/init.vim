@@ -203,8 +203,6 @@ nnoremap <Leader><C-k> i<C-k><Return><C-\><C-n>
 
 " smarter tag following
 nnoremap <C-]> <Cmd>call my#misc#smart_goto()<CR>
-" testing out using this for goto references since I barely use :tselect
-" nnoremap g] <Cmd>call my#misc#smart_goto_select()<CR>
 nnoremap g<C-]> <Cmd>call my#misc#smart_goto()<CR>
 
 " toggle colorcolumn with <space>8

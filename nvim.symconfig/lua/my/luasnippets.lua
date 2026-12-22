@@ -4,7 +4,6 @@ local luasnip = require('luasnip')
 local s = luasnip.snippet
 local f = luasnip.function_node
 local t = luasnip.text_node
-local i = luasnip.insert_node
 local time = require('my.time')
 
 mod.load = function()
@@ -55,7 +54,7 @@ mod.load = function()
     }),
   })
 
-  function journal_note_snippet(trigger, time_factory)
+  local function journal_note_snippet(trigger, time_factory)
     return
       s(trigger, {
         t('# '),

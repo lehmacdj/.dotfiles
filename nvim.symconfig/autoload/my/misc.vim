@@ -107,33 +107,15 @@ function! my#misc#smart_goto() abort
   endif
 endfunction
 
-" my#misc#smart_goto_select is to my#misc#smart_goto as <C-]> (:tag) is to g<C-]>
-" (:tselect)
-function! my#misc#smart_goto_select() abort
-  if tagfiles() == [] && &tagfunc == ''
-    call my#misc#err('no tag file found')
-    lua require('telescope.builtin')
-      \ .grep_string({ prompt_title = 'no tag file; fell back to rg' })
-    return
-  else
-    " need to feedkeys so that E325 (swap file detected) doesn't get swallowed
-    call feedkeys("g\<C-]>", 'n')
-    normal! g
-  endif
-endfunction
-
 function! my#misc#PrettySimple(type, is_visual = v:false) abort
   let sel_save = &selection
   let &selection = 'inclusive'
 
   if a:is_visual
-    echom 'a:type = visual'
     silent exe "normal! gv!pretty-simple -c no-color\<C-m>"
   elseif a:type ==# 'line' " otherwise we're in operator mode
-    echom 'a:type = line'
     silent exe "normal! '[V']!pretty-simple -c no-color\<C-m>"
   else
-    echom 'a:type = standard'
     silent exe "normal! `[v`]!pretty-simple -c no-color\<C-m>"
   endif
 
