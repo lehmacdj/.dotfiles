@@ -21,11 +21,12 @@ bindkey -M vicmd '^f' edit-command-line
 # bindkey -M viins '^r' history-incremental-search-backward
 # bindkey -M vicmd '^r' history-incremental-search-backward
 
-# search forward and backward
-bindkey -M viins '^k' history-search-backward
-bindkey -M vicmd '^k' history-search-backward
-bindkey -M viins '^j' history-search-forward
-bindkey -M vicmd '^j' history-search-forward
+# search forward and backward for commands that contain what is already typed
+# (widgets from zsh/plugins/zsh-history-substring-search, loaded by zshrc)
+bindkey -M viins '^k' history-substring-search-up
+bindkey -M vicmd '^k' history-substring-search-up
+bindkey -M viins '^j' history-substring-search-down
+bindkey -M vicmd '^j' history-substring-search-down
 
 # go forward and backward in insert mode
 bindkey -M viins '^n' down-history
