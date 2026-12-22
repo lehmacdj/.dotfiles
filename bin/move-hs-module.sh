@@ -60,14 +60,14 @@ sed -E -i '' "s/^module $old_module/module $new_module/" "$destination_file"
 # Update references in all Haskell files
 find . -name "*.hs" | while read -r file; do
     # Update import statements for the exact module
-    sed -E -i '' "s/^import( qualified)? $old_module([^.]|$)/import\\1 $new_module\\2/g" "$file"
+    sed -E -i '' "s/^import( qualified)? $old_module([^.[:alnum:]_']|$)/import\\1 $new_module\\2/g" "$file"
 
     # Update qualified imports for the exact module
     # skip this because it's hard to guess what `as` alias is used, and it generally won't be the fully qualified name
     # sed -i "s/\([^.]\)$old_module\.\([A-Za-z]\)/\1$new_module.\2/g" "$file"
 
     # Update export lists for the exact module
-    sed -E -i '' "s/^(.+)module $old_module([^.]|$)/\\1module $new_module\\2/g" "$file"
+    sed -E -i '' "s/^(.+)module $old_module([^.[:alnum:]_']|$)/\\1module $new_module\\2/g" "$file"
 done
 
 echo "moved $old_module to $new_module"
