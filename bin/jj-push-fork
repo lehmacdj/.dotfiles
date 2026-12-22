@@ -5,6 +5,9 @@
 # (which restores trunk() and normal push behavior).
 set -euo pipefail
 
-jj bookmark track main@upstream || true
-jj git push --remote origin --bookmark main --allow-new || true
-jj bookmark untrack main@upstream
+# already tracked is fine; a missing main@upstream makes the next step fail
+jj bookmark track main --remote upstream || true
+# jj only pushes a new bookmark to a remote where it is tracked
+jj bookmark track main --remote origin
+jj git push --remote origin --bookmark main
+jj bookmark untrack main --remote upstream

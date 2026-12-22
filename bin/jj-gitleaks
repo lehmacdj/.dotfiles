@@ -3,8 +3,8 @@
 # part of ::REVSET not already on a remote.
 #
 # jj runs no git hooks (it has no commit hooks and `jj git push` passes
-# --no-verify to git), so `jj-push` and `jj-submit` call this instead of
-# relying on a pre-push hook. Running `jj git push` directly skips the scan.
+# --no-verify to git), so `jj-push` calls this instead of relying on a
+# pre-push hook. Running `jj git push` directly skips the scan.
 #
 # Usage: jj-gitleaks [REVSET]   (default: bookmarks())
 set -euo pipefail

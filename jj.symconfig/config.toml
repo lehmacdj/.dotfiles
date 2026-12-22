@@ -33,7 +33,6 @@ push = ["util", "exec", "--", "jj-push"]
 sq = ["squash"]
 pp = ["util", "exec", "--", "bash", "-c", "jj pull && jj push"]
 tug = ["util", "exec", "--", "jj-tug"]
-convert-to-colocated = ["util", "exec", "--", "jj-convert-to-colocated"]
 push-fork = ["util", "exec", "--", "jj-push-fork"]
 track = ["bookmark", "track"]
 untrack = ["bookmark", "untrack"]
@@ -44,7 +43,6 @@ regen = ["util", "exec", "--", "jj-regen"]
 nw = ["util", "exec", "--", "jj-new-workspace"]
 
 # work things
-submit = ["util", "exec", "--", "jj-submit"]
 pre-commit = ["util", "exec", "--", "jj-pre-commit"]
 
 [merge-tools.diffconflicts]
@@ -100,7 +98,6 @@ str.trim()
 '''
 # an up to 40 character string that is a valid bookmark name for a change
 # produces a bookmark name like devin/factor-listeningchallengeprom/wswz
-'change_bookmark' = 'change_bookmark_for(self)'
 'change_bookmark_for(commit)' = '''
 "devin/"
   ++ bookmarkify(commit.description().first_line()).substr(0, 29)
