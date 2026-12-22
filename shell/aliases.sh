@@ -294,22 +294,9 @@ function xargs_newlines_vim () {
     "$EDITOR" "$@" "${args[@]}"
 }
 
-# edit all files with a git conflict and populate them into the quickfix list
-# depends on 'git conflicts' alias defined in the global git config
-# requires being in the root of the git repository because of the way git
-# conflicts works
-function viconflicts () {
-    # for some reason nvim fails to resume in specifically in zsh if the files
-    # are piped into xargs
-    # using <<< works, but appends an extra newline to the list of files so we
-    # have the remove the last argument from the list
-    xargs_newlines_vim +"vimgrep /<<<<<<</g ##" <<<"$(git conflicts)"
-}
-
-# edit all files with a git conflict and populate them into the quickfix list
-# depends on 'git conflicts' alias defined in the global git config
-# requires being in the root of the git repository because of the way git
-# conflicts works
+# edit all files with unstaged changes and populate the quickfix list with the
+# changed hunks; requires being in the root of the git repository because git
+# prints paths relative to it
 function vihunks () {
     xargs_newlines_vim +":GitGutterQuickFix" +":cc 1" <<<"$(git diff --name-only)"
 }
@@ -397,18 +384,6 @@ function imgdiff () {
     tmpfile="$(mktemp -t imgdiff).png"
     magick compare "$1" "$2" "$tmpfile"
     open "$tmpfile"
-}
-
-# helper function for making stgit easier to use; `stg` is hard to type because
-# it's all in one hand and st series which I want to do fairly frequently is
-# even more annoying to type
-function st () {
-    if [ -z "$*" ]; then
-        stg series
-        git s
-    else
-        stg "$@"
-    fi
 }
 
 # Unfortunately this is relatively frequently necessary when Xcode ends up with
