@@ -26,6 +26,9 @@ Every skill lives as a suffix-free `llm/skills/<name>/` directory containing a
 
 Only directories are linked; hidden ones and stray files are ignored.
 
+Skills that only work in Codex live in `llm/codex-skills/<name>/` instead and
+are linked only into `~/.codex/skills/`.
+
 `llm/` is also the root of the `devin-skills` Cowork plugin declared in
 `.claude-plugin/marketplace.json`, which is why skills live in `llm/skills/`
 and carry no suffix: that is the directory the plugin scans by default, and a

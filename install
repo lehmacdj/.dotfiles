@@ -200,6 +200,8 @@ skill_dirs=(-type d ! -name ".*")
 linkfiles "/llm/skills" "" 1 "claude_skill_mapper" "${skill_dirs[@]}"
 linkfiles "/llm/skills" "" 1 "codex_skill_mapper" "${skill_dirs[@]}"
 linkfiles "/llm/skills" "" 1 "gemini_skill_mapper" "${skill_dirs[@]}"
+# skills that only work in Codex
+linkfiles "/llm/codex-skills" "" 1 "codex_skill_mapper" "${skill_dirs[@]}"
 
 function xcode_userdata_mapper { echo "$xcode_userdata_path/$1"; }
 if [ -n "$DARWIN" ]; then
