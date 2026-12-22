@@ -247,19 +247,17 @@ function date-timestamp () {
 }
 
 function replace {
+  local globs=()
+  while [ "$1" = "--glob" ] && [ $# -ge 2 ]; do
+    globs+=("--glob" "$2")
+    shift 2
+  done
   [ $# -eq 1 ] || [ $# -eq 2 ] || {
     echo >&2 "usage: replace [--glob <glob> ...] <find-pattern> [<replace-pattern>]"
     echo >&2 "usage: replace: find/replace all files under the current directory"
     echo >&2 "usage: You can skip the replace pattern to preview what will be replaced."
     return 1
   }
-  local globs=()
-  while [ "$1" = "--glob" ]; do
-    shift
-    globs+=("--glob")
-    globs+=("$1")
-    shift
-  done
   local target
   target="$1"
   if [ $# -eq 1 ]; then
@@ -397,39 +395,6 @@ ddd () {
   then
     rm -rf ~/Library/Developer/Xcode/DerivedData
   fi
-}
-
-# Move and simlink at the original location
-# if multiple files are moved to a single directory link all of them
-mvln() {
-    if [ "$#" -lt 2 ]; then
-        echo "mvln: missing file operand"
-        echo "Usage: mvln source... destination"
-        return 1
-    fi
-
-    local sources=()
-    while [ $# -gt 1 ]; do
-        sources+=("$1")
-        shift
-    done
-    local dest="$1"
-
-    if [ -d "$dest" ]; then
-        for src in "${sources[@]}"; do
-            mv "$src" "$dest"
-            ln -s "$dest/$(basename "$src")" "$src"
-        done
-    else
-        if [[ ${#sources[@]} -gt 1 ]]; then
-            echo "mvln: target '$dest' is not a directory"
-            return 1
-        else
-            src="${sources[0]}"
-            mv "$src" "$dest"
-            ln -s "$dest" "$src"
-        fi
-    fi
 }
 
 set_window_title() {
