@@ -11,11 +11,37 @@ input="$(cat)"
 # the 5h percentage into ctx_pct. Newline-delimited values can't contain a
 # newline in practice, so this stays unambiguous.
 mapfile -t fields < <(
-  printf '%s' "$input" | jq -r '[
+  printf '%s' "$input" | jq -r '
+  # The window shown is the auto-compact window (400k by default on 1M models),
+  # since that is what used_percentage is measured against and where the session
+  # really ends up compacting. The payload only has the model maximum
+  # (context_window_size), so recover the window from tokens / percentage:
+  # https://code.claude.com/docs/en/statusline#context-window-fields
+  # Reading the settings instead would mean copying the precedence of the env
+  # var, flag, /autocompact and per-model defaults, which change.
+  #
+  # The percentage is a rounded integer, so it only narrows the window to a
+  # range. Take the most likely size in that range: the model maximum, else the
+  # nearest multiple of 100k, 10k or 1k. Cost: multiples of 100k can be off
+  # below about 4% used, and others for longer (250k until about 20% used).
+  # 0 means unknown (no response yet).
+  def compact_window:
+    (.total_input_tokens // 0) as $used | (.used_percentage // 0) as $pct |
+    if $used <= 0 or $pct < 1 then 0 else
+      ($used * 100 / $pct) as $estimate |
+      ($used * 100 / ($pct + 0.5)) as $low |
+      ($used * 100 / ($pct - 0.5)) as $high |
+      first(
+        (.context_window_size // 0),
+        ((100000, 10000, 1000) as $step | ($estimate / $step | round) * $step),
+        ($estimate | round)
+        | select(. >= $low and . <= $high))
+    end;
+  [
     .model.display_name // "?",
     (.workspace.current_dir // .cwd // "?"),
     (.context_window.total_input_tokens // 0),
-    (.context_window.context_window_size // 0),
+    (.context_window // {} | compact_window),
     (.context_window.used_percentage // ""),
     (.rate_limits.five_hour.used_percentage // ""),
     (.rate_limits.seven_day.used_percentage // ""),
@@ -49,18 +75,13 @@ source "$HOME/.dotfiles/shell/format-path.sh"
 format_path --color=ansi "$cwd"
 dir="$REPLY"
 
-# --- context usage (e.g. 45k/256k 18%) -------------------------------------
+# --- context usage (e.g. 72k/400k 18%) -------------------------------------
 # total_input_tokens is the input-only count Claude Code uses for used_percentage.
 fmt_k() { printf '%dk' $(( (${1:-0} + 500) / 1000 )); }
-ctx=""
-if (( ctx_size > 0 )); then
-  if [[ -n "$ctx_pct" ]]; then
-    ctx_pct="$(LC_ALL=C printf '%.0f' "$ctx_pct")"
-  else
-    ctx_pct=$(( ctx_in * 100 / ctx_size ))
-  fi
-  ctx="$(color_for "$ctx_pct")$(fmt_k "$ctx_in")/$(fmt_k "$ctx_size") ${ctx_pct}%${reset}"
-fi
+ctx_pct="$(LC_ALL=C printf '%.0f' "${ctx_pct:-0}")"
+ctx="$(fmt_k "$ctx_in")"
+(( ctx_size > 0 )) && ctx+="/$(fmt_k "$ctx_size")"
+ctx="$(color_for "$ctx_pct")$ctx ${ctx_pct}%${reset}"
 
 # --- usage limits (the data behind /usage) ---------------------------------
 # Pro/Max only, and absent until the first API response in the session.
@@ -79,9 +100,7 @@ fi
 # Order: context window, directory, usage limits, model. The session id is not
 # shown here: a status line can't draw buttons, so the copy-session-id mod
 # (llm/mods/copy-session-id) offers it as a "copy sid" button in the prompt footer.
-parts=()
-[[ -n "$ctx" ]] && parts+=("$ctx")
-parts+=("$dir")
+parts=("$ctx" "$dir")
 [[ -n "$five_seg" ]] && parts+=("$five_seg")
 [[ -n "$seven_seg" ]] && parts+=("$seven_seg")
 parts+=("$model${effort:+ $effort}")
