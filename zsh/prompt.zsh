@@ -660,6 +660,7 @@ _prompt_async_maybe() {
 #
 
 _prompt_preexec() {
+  (( _prompt_marks )) && print -n '\e]133;C\a'
   _prompt_cmd_ran=1
   _prompt_cmd_start=$EPOCHREALTIME
 }
@@ -673,6 +674,9 @@ _prompt_precmd() {
   local REPLY=""
   local -i last_status=$_prompt_raw_status
   local -a pipe_statuses=("${_prompt_raw_pipestatus[@]}")
+
+  (( _prompt_marks && _prompt_cmd_ran )) \
+    && print -n "\e]133;D;${last_status}\a"
 
   # Jobs
   local -i njobs=${#jobstates}
@@ -784,7 +788,7 @@ if [[ -o interactive ]]; then
   add-zle-hook-widget line-pre-redraw _prompt_zle_refresh
 fi
 
-# Keep PROMPT and PROMPT2 constant so Kitty's OSC 133 marks survive redraws.
+# Keep PROMPT and PROMPT2 constant so OSC 133 marks survive redraws.
 PROMPT='${_p_left}'
 if [[ $TERM == (xterm-kitty|xterm-rex) ]]; then
   # Tag RPROMPT with an invisible underline color (underline stays off) so
@@ -795,6 +799,17 @@ else
   RPROMPT='${_p_right}'
 fi
 PROMPT2='%F{8}∙%f '
+
+# OSC 133 marks tell the terminal where prompts (A), typed commands (B) and
+# output (C to D, with the exit status) start, e.g. for cmd+up/cmd+down in Rex.
+# kitty's shell integration adds its own, and Rex has none. _ksi_fd tells them
+# apart because, unlike KITTY_SHELL_INTEGRATION, it's still set on hot reload.
+# https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md
+typeset -gi _prompt_marks=$(( ! ${+_ksi_fd} ))
+if (( _prompt_marks )); then
+  PROMPT=$'%{\e]133;A\a%}'$PROMPT$'%{\e]133;B\a%}'
+  PROMPT2=$'%{\e]133;A;k=s\a%}'$PROMPT2$'%{\e]133;B\a%}'
+fi
 
 #
 # === Hot Reload ===
