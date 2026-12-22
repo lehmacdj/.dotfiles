@@ -54,7 +54,7 @@ bind("ctrl+tab", "last_tab")
 bind("cmd+ctrl+]", "client.tab.move.forward")
 bind("cmd+ctrl+[", "client.tab.move.backward")
 bind("cmd+s", "client.tab.rename")
-bind("cmd+ctrl+t", "pane.move_to_tab")
+bind("cmd+ctrl+t", "move_pane_to_tab")
 
 -- == Splits ==================================================================
 bind("cmd+d", "pane.split", { direction = "auto" })

@@ -191,6 +191,60 @@ rex.action({
   end,
 })
 
+-- Rex's own pane.move_to_tab only lists the existing tabs, and can't be extended.
+-- Moving to a new tab is a separate action, pane.move_to_new_tab. This offers
+-- both in one list, at the cost of rebuilding Rex's list of tabs here.
+rex.action({
+  name = "move_pane_to_tab",
+  title = "Move Pane to New or Existing Tab…",
+  category = "Pane",
+  run = function(ctx)
+    local block_id = M.focused(ctx)
+    local at = locate(block_id)
+    local items, anchors = {}, {}
+    -- a pane that is alone in its tab already has a tab of its own
+    if #at.path > 0 or #at.window.layers > 1 then
+      items[1] = { id = "new", title = "New Tab", icon = "plus" }
+    end
+    for i, window in ipairs(check(rex.session.view({})).windows or {}) do
+      local anchor = window.focused_block_id
+      if anchor and window.window_id ~= at.window.window_id then
+        local title = window.label
+        -- tabs without a name of their own are labelled like "Window d7d1d090"
+        if not title or title == "" or title:match("^Window %x+$") then
+          local reply = rex.block.call(TERMINAL, "title", { block_id = anchor })
+          if reply and reply.title ~= "" then title = reply.title end
+        end
+        anchors[window.window_id] = anchor
+        items[#items + 1] = {
+          id = window.window_id,
+          title = title,
+          subtitle = M.cwd(anchor),
+          detail = "Tab " .. i,
+          icon = "terminal",
+        }
+      end
+    end
+    if #items == 0 then return end
+
+    local target = rex.ui.pick({ title = "Move pane to", items = items })
+    if target == "new" then
+      rex.client.queue("pane.move_to_new_tab")
+    elseif target then
+      check(rex.session.move_block({
+        block_id = block_id,
+        anchor_block_id = anchors[target],
+      }))
+      -- the server's switch to the tab doesn't give it keyboard focus in the app
+      -- (see new_home_tab below)
+      rex.client.queue("session.select", {
+        session_id = ctx.session_id,
+        window_id = target,
+      })
+    end
+  end,
+})
+
 -- == Tabs and font ===========================================================
 
 -- Like kitty, tabs start in the home directory and only splits keep the current
