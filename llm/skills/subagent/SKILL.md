@@ -70,7 +70,7 @@ subagent wait design tests --timeout 60      # Bounded wait; exits 124 on timeou
 - `subagent events <id>` emits machine-readable NDJSON/JSONL (`seq`, `ts`, `session`, `turn`, `turn_id`, `type`, plus full structured fields for `turn_start`, `status`, `tool_call`, `tool_call_update`, `plan`, `thought`, `message_delta`, `permission_request`, `permission_decision`, `steer`, `cancel`, `usage`, `turn_end`). Filter with `--turn N`, `--since SEQ`, or `--tail N`; pass `-f`/`--follow` (optionally with `--timeout S`) to stream live until the current turn settles.
 - `subagent show <id>` reports live `turn_status`, `turn_elapsed_seconds`, `last_activity`, `capabilities`, `tool_calls`, `files_touched`, and provider-reported `usage`/`cost`/`context`. Add `--activity` (and optional `--tail N`) for the recent timeline and partial response.
 - `subagent wait <id>...` returns immediately if a session already finished (reading its saved turn output) or paused on a permission request (exit code 3). With `--any`, it returns immediately if any given session has already settled, otherwise waits until the first running session finishes or pauses. `wait --timeout` exits with code `124` and leaves running workers untouched while printing each still-running session's `last_activity`. Without `--timeout` it waits as long as the turn runs, but fails with exit code 1 if a running worker accepts no connections for 15 seconds.
-- `subagent cancel <id>` sends ACP `session/cancel` to stop only the current turn while preserving session context and keeping the worker warm. Use `subagent stop <id>` to kill the worker process.
+- `subagent cancel <id>` sends ACP `session/cancel` to stop only the current turn while preserving session context and keeping the worker warm. Use `subagent stop --force <id>` to kill the worker process in the middle of a turn.
 - `subagent steer <id> "message"` (also accepts `-f <path>` / `-f -`) injects a steering message into an active turn (`claude` and `codex` via ACP `_session/steering`, `agy` via mid-turn `session/prompt` handoff; check `steering=yes/no` in `subagent providers`).
 
 ## Send follow-up messages
@@ -82,7 +82,7 @@ subagent send codex-a3f9c2 "Now add a unit test for the edge case you found."
 subagent send -w codex-a3f9c2 "Now add a unit test for the edge case you found."
 ```
 
-Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup). Without `--wait`, `send` fails fast if a turn is already active. With `-w`/`--wait`, `send` serializes behind an in-flight turn (and if `--timeout` expires before dispatch or completion, it exits `124` without killing the active turn). If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. `send` accepts `--prompt-file`, `--model`, `--effort`, `-w`/`--wait`, `--timeout`, and `--json`.
+Follow-ups talk directly to the warm background worker over a local Unix socket (skipping CLI and MCP startup). Without `--wait`, `send` fails fast if a turn is already active. With `-w`/`--wait`, `send` serializes behind an in-flight turn (and if `--timeout` expires before dispatch or completion, it exits `124` without killing the active turn). If the worker has already stopped or idled out (default 30 minutes), `send` transparently starts a fresh worker and resumes the provider's native session from disk. A session keeps the model it was spawned with; to use another one, spawn a new session. `send` accepts `--prompt-file`, `--effort`, `-w`/`--wait`, `--timeout`, and `--json`.
 
 ## Answer permission requests
 
@@ -102,8 +102,9 @@ subagent list --all          # Sessions across all directories
 subagent show <id>           # Print saved metadata, capabilities, telemetry, worker status, and live last_activity
 subagent show <id> --activity # Also print the recent tool/progress timeline and partial/latest response
 subagent events <id>         # Print structured JSONL event stream (add -f/--follow to stream live)
-subagent stop <id>...        # Stop workers (and the sessions they spawned), keeping history resumable
-subagent stop --all          # Stop all running background workers
+subagent stop <id>...        # Stop workers (and the sessions they spawned), keeping history resumable; refuses if any of them is mid-turn
+subagent stop --all          # Stop all running background workers; same condition
+subagent stop --force <id>   # Stop even mid-turn; anything waiting for that turn exits with an error
 subagent attach <id>         # Take over a session interactively in its native CLI
 subagent rm <id>...          # Stop workers and forget the sessions (and the sessions they spawned)
 subagent update              # Install the pinned ACP adapter versions (claude-agent-acp, codex-acp); does nothing if they are installed

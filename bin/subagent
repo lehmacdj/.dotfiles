@@ -65,6 +65,8 @@ ACP_READ_TICK_BYTES = 262144
 # that sessions spawned from inside a subagent record it as their parent.
 PARENT_ENV = "SUBAGENT_PARENT"
 SUMMARY_LIMIT = 400
+# raw_error of a turn that ended because its worker was stopped or killed.
+WORKER_STOPPED = "SIGTERM"
 NOBODY_ANSWERED = (
     "Nobody answered this permission request in time; carry on without it "
     "and do not ask again this turn."
@@ -4301,7 +4303,7 @@ class WorkerServer:
                 ok=False,
                 status="failed",
                 error=f"{self.provider} worker stopped before finishing",
-                raw_error="SIGTERM",
+                raw_error=WORKER_STOPPED,
             )
         self._close_all_clients()
         self._release_turn_lock()
@@ -4591,7 +4593,8 @@ def query_worker(
             # that decision to the user.
             raise SubagentError(
                 "the worker was started by a different version of subagent; "
-                f"run 'subagent stop {session_key}' and repeat the command",
+                f"run 'subagent stop {session_key}' (with --force if a turn is "
+                "running) and repeat the command",
                 resp["error"],
             )
         return resp
@@ -4780,7 +4783,8 @@ def emit_turn_output(
         print(f"error: {err}{detail}", file=sys.stderr)
 
     body = str(result.get("response") or "")
-    if status == "failed" and not body:
+    stopped = result.get("raw_error") == WORKER_STOPPED
+    if status == "failed" and not body and (record is None or not stopped):
         return 1
     # A failed first turn has no record: its session was already removed.
     if record is not None:
@@ -4820,11 +4824,17 @@ def allow_command(session_key: str, permission: dict[str, Any]) -> str:
 
 
 def keep_turn(result: dict[str, Any]) -> bool:
-    """Successful, paused, cancelled, and truncated turns have resumable state."""
-    return bool(result.get("ok")) or result.get("status") in (
-        "needs_permission",
-        "incomplete",
-        "cancelled",
+    """Whether a session stays resumable after its first turn ended like this.
+
+    That includes a turn cut short by `stop`, once the provider has a session.
+    """
+    return (
+        bool(result.get("ok"))
+        or result.get("status") in ("needs_permission", "incomplete", "cancelled")
+        or (
+            result.get("raw_error") == WORKER_STOPPED
+            and bool(result.get("session_id"))
+        )
     )
 
 
@@ -5002,7 +5012,6 @@ def cmd_send(args: argparse.Namespace) -> int:
                     )
                 busy_record = record
             else:
-                model = args.model if args.model is not None else record.model
                 effort = (
                     args.effort if args.effort is not None else record.effort
                 )
@@ -5017,7 +5026,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                         session_key=record.id,
                         provider=record.provider,
                         cwd=record.cwd,
-                        model=model,
+                        model=record.model,
                         effort=effort,
                         native_session_id=record.session_id,
                         idle_timeout=idle_timeout,
@@ -5031,7 +5040,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                     result = dispatch_turn_on_worker(
                         session_key=record.id,
                         prompt=prompt,
-                        model=model,
+                        model=record.model,
                         effort=effort,
                         permission_timeout=args.permission_timeout,
                     )
@@ -5046,7 +5055,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                     result = dispatch_turn_on_worker(
                         session_key=record.id,
                         prompt=prompt,
-                        model=model,
+                        model=record.model,
                         effort=effort,
                         permission_timeout=args.permission_timeout,
                     )
@@ -5123,8 +5132,6 @@ def cmd_answer(args: argparse.Namespace) -> int:
         }
         if allow:
             payload.update(request_id=args.request_id, operation=args.operation)
-        else:
-            payload["message"] = args.message
         try:
             result = query_worker(
                 record.id, payload, timeout=CLIENT_READ_TIMEOUT
@@ -5210,7 +5217,7 @@ def _saved_result_for_session(
                 mode=saved.get("mode") or record.mode,
                 response=str(saved.get("response") or ""),
                 error="subagent worker stopped before finishing the turn",
-                raw_error="EOF",
+                raw_error=WORKER_STOPPED,
                 notices=list(saved.get("notices") or []),
                 duration_seconds=float(saved.get("duration_seconds") or 0.0),
                 status="failed",
@@ -5382,8 +5389,8 @@ def _collect_wait_results(
                 if time.monotonic() - since >= WORKER_UNREACHABLE_GRACE:
                     raise SubagentError(
                         f"the worker of {rec.id} is running but does not "
-                        f"accept requests; run 'subagent stop {rec.id}' to "
-                        "stop it",
+                        f"accept requests; run 'subagent stop --force "
+                        f"{rec.id}' to stop it",
                         f"no connection for {WORKER_UNREACHABLE_GRACE:g}s",
                     )
                 connect_waiter(rec)
@@ -5769,7 +5776,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         if exc.detail == "ETIMEDOUT":
             raise SubagentError(
                 f"timed out waiting for {record.id} to cancel after "
-                f"{timeout:g}s; run 'subagent stop {record.id}' to force-stop",
+                f"{timeout:g}s; run 'subagent stop --force {record.id}' "
+                "to force-stop",
                 "ETIMEDOUT",
             ) from exc
         raise
@@ -6083,6 +6091,20 @@ def cmd_stop(args: argparse.Namespace) -> int:
     else:
         raise SubagentError("provide session IDs or --all")
 
+    if not args.force:
+        busy = [
+            rec.id
+            for rec in targets
+            if worker_state(rec.id)[0] in ("busy", "needs-permission")
+        ]
+        if busy:
+            raise SubagentError(
+                f"a turn is still running in {', '.join(busy)}, so nothing was "
+                "stopped; wait for it, interrupt it with 'subagent cancel', or "
+                "pass --force to stop it anyway",
+                "EBUSY",
+            )
+
     stopped = stop_workers([rec.id for rec in targets])
     for rec in targets:
         if rec.id in stopped:
@@ -6258,7 +6280,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-file",
         help="Read prompt text from a file (pass '-' for stdin)",
     )
-    p_send.add_argument("--model", help="Override the provider's model")
     p_send.add_argument(
         "--effort",
         help="Override the provider's reasoning effort level",
@@ -6436,6 +6457,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument(
         "--all", action="store_true", help="Stop all running workers"
     )
+    p_stop.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Also stop sessions in the middle of a turn; commands waiting for "
+            "that turn then exit with an error"
+        ),
+    )
     p_stop.set_defaults(func=cmd_stop)
 
     p_attach = sub.add_parser(
@@ -6479,7 +6508,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deny a subagent's pending permission request (async by default; pass -w/--wait to block)",
     )
     p_deny.add_argument("id", help="Session ID or name")
-    p_deny.add_argument("--message", help="Reason passed to the subagent")
     for p_answer in (p_allow, p_deny):
         p_answer.add_argument(
             "-w",

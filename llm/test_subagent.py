@@ -619,7 +619,7 @@ class SubagentTestBase(unittest.TestCase):
 
     def tearDown(self) -> None:
         try:
-            self.run_cli(["stop", "--all"], check=False)
+            self.run_cli(["stop", "--all", "--force"], check=False)
         except Exception:
             pass
         self._tmp.cleanup()
@@ -1279,20 +1279,6 @@ class AsyncAndControlTests(SubagentTestBase):
         self.assertNotEqual(r_leak.returncode, 0)
         self.assertLess(elapsed, 6.0)
 
-    def test_queued_send_reloads_updated_model(self) -> None:
-        self.run_cli(["spawn", "-w", "claude", "--name", "qm", "init"], check=True)
-        self.run_cli(
-            ["send", "qm", "--model", "sonnet", "SLOW:0.6"],
-            check=True,
-        )
-        # Concurrent send --wait without --model waits behind turn 2 and must
-        # inherit model=sonnet saved by turn 2.
-        r3 = self.run_cli(
-            ["send", "-w", "qm", "--json", "after sonnet"], check=True
-        )
-        d3 = json.loads(r3.stdout)
-        self.assertEqual(d3["model"], "sonnet")
-
     def test_failed_turn_prints_partial_response(self) -> None:
         # A failed first turn removes the session, so there is no header.
         first = self.run_cli(["spawn", "-w", "claude", "PARTIAL_FAIL"])
@@ -1354,6 +1340,39 @@ class NestedSessionTests(SubagentTestBase):
             lambda: self.statuses() == {"p": "stopped", "c": "stopped"}
         )
 
+    def test_stop_refuses_mid_turn_unless_forced(self) -> None:
+        # The child is busy, so its idle parent must not be stopped either.
+        r = self.run_cli(
+            ["spawn", "-w", "claude", "--name", "p", "--json", "hi"], check=True
+        )
+        spawn = subprocess.Popen(
+            [sys.executable, str(SUBAGENT_BIN),
+             "spawn", "-w", "claude", "--name", "c", "SLOW:20"],
+            cwd=str(self.work_dir),
+            env=self.base_env({"SUBAGENT_PARENT": json.loads(r.stdout)["id"]}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.wait_until(
+            lambda: any(
+                "SLOW:20" in t.get("prompt", "") for t in self.read_traces()
+            )
+        )
+        for target in ("c", "p", "--all"):
+            refused = self.run_cli(["stop", target])
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("--force", refused.stderr)
+        self.assertEqual(self.statuses(), {"p": "warm", "c": "busy"})
+
+        self.run_cli(["stop", "--force", "c"], check=True)
+        out, err = spawn.communicate(timeout=10)
+        self.assertEqual(spawn.returncode, 1)
+        self.assertIn("stopped before finishing", err)
+        self.assertIn("status=failed", out)
+        # The session survives and can be resumed.
+        self.run_cli(["send", "-w", "c", "again"], check=True)
+
     def test_stop_shares_one_grace_period(self) -> None:
         # These providers ignore SIGTERM, so closing each takes
         # CHILD_STOP_GRACE.
@@ -1365,7 +1384,7 @@ class NestedSessionTests(SubagentTestBase):
             ) == len(names)
         )
         start = time.monotonic()
-        self.run_cli(["stop", "a"], check=True)
+        self.run_cli(["stop", "--force", "a"], check=True)
         self.assertLess(
             time.monotonic() - start, 2 * subagent.CHILD_STOP_GRACE
         )
