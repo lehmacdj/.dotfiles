@@ -19,6 +19,18 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
     vim.api.nvim_buf_set_keymap(bufnr, mode, keys, map, {noremap=true, silent=true})
   end
 
+  -- Runs command on event in this buffer only. Clears the group's existing
+  -- autocmds for the buffer, because several servers can attach to it.
+  local function buf_set_autocmd(group, event, command)
+    vim.api.nvim_create_augroup(group, { clear = false })
+    vim.api.nvim_clear_autocmds { group = group, buffer = bufnr }
+    vim.api.nvim_create_autocmd(event, {
+      group = group,
+      buffer = bufnr,
+      command = command,
+    })
+  end
+
   -- always mappings (these make sense regardless of the capabilities of
   -- the server
   buf_set_keymap('n', '<Leader>lr', '<cmd>LspRestart<CR>')
@@ -30,12 +42,11 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
   buf_set_keymap('n', '[g', '<cmd>lua vim.diagnostic.jump{count=-1}<CR>')
   buf_set_keymap('n', ']g', '<cmd>lua vim.diagnostic.jump{count=1}<CR>')
   buf_set_keymap('n', '<Leader>q', '<cmd>lua require"my.diagnostics".setqflist()<CR>:cc 1<CR>')
-  vim.cmd [[
-    augroup LspDiagnostics
-      autocmd! * <buffer>
-      autocmd CursorHold * silent! lua vim.diagnostic.open_float { scope = "cursor", focus = false }
-    augroup END
-  ]]
+  buf_set_autocmd(
+    'LspDiagnostics',
+    'CursorHold',
+    'silent! lua vim.diagnostic.open_float { scope = "cursor", focus = false }'
+  )
 
   -- maybe worth learning to use gra from lsp-defaults instead?
   if client:supports_method("textDocument/codeAction") then
@@ -44,12 +55,11 @@ mod.on_attach_opts = function(opts) return function(client, bufnr)
 
   if not opts.no_formatting and client:supports_method("textDocument/formatting") then
     buf_set_keymap('n', '<space>=', [[<cmd>lua require('my.lsp').guarded_autoformat()<CR>]])
-    vim.cmd [[
-      augroup LspFormatting
-        autocmd! * <buffer>
-        autocmd BufWritePre <buffer> lua require('my.lsp').guarded_autoformat()
-      augroup END
-    ]]
+    buf_set_autocmd(
+      'LspFormatting',
+      'BufWritePre',
+      "lua require('my.lsp').guarded_autoformat()"
+    )
   end
 end end
 
