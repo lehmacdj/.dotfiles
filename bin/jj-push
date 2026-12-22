@@ -23,6 +23,8 @@ add_ref_targets() {
   done <<< "$cids"
 }
 
+# --all, --tracked and --deleted choose what to push themselves
+use_default_revs=1
 args=("$@")
 i=0
 while [ "$i" -lt "${#args[@]}" ]; do
@@ -32,7 +34,11 @@ while [ "$i" -lt "${#args[@]}" ]; do
       exec jj git push "$@"
       ;;
     --all|--tracked)
+      use_default_revs=
       scan_revs="$scan_revs | bookmarks() | tags()"
+      ;;
+    --deleted)
+      use_default_revs=
       ;;
     -c|--change|-r|--revision|--revisions)
       i=$((i + 1))
@@ -85,4 +91,6 @@ while [ "$i" -lt "${#args[@]}" ]; do
 done
 
 jj-gitleaks "$scan_revs"
-exec jj git push --revisions "$default_revs" "$@"
+# jj rejects --revisions together with those flags
+[ -z "$use_default_revs" ] || set -- --revisions "$default_revs" "$@"
+exec jj git push "$@"
