@@ -106,12 +106,12 @@ set backspace=indent,eol,start
 " Easy macro-replay
 nnoremap Q @q
 xnoremap Q @q
-" always yank to system clipboard
-nnoremap y "+y
+" yank to the system clipboard unless a register was given explicitly
+nnoremap <expr> y v:register ==# '"' ? '"+y' : 'y'
 " special cased to make Y more logical (matching C/D)
-nnoremap Y "+y$
-vnoremap y "+y
-nnoremap yy "+yy
+nnoremap <expr> Y v:register ==# '"' ? '"+y$' : 'y$'
+vnoremap <expr> y v:register ==# '"' ? '"+y' : 'y'
+nnoremap <expr> yy v:register ==# '"' ? '"+yy' : 'yy'
 " make gq use gw which is pretty much just a better version of gq
 nnoremap gq gw
 nnoremap gqq gww
@@ -148,8 +148,6 @@ augroup vim_config_autorefresh
     autocmd BufWritePost $VIMHOME/autoload/**/*.vim :source <afile>
 augroup END
 
-" Delete buffers from buffer list interactively
-nnoremap <Leader>db <Cmd>call my#misc#InteractiveBufDelete()<CR>
 " run the last normal mode command
 nnoremap <Leader>: :<Up><CR>
 xnoremap <Leader>: :<Up><CR>
