@@ -3,7 +3,7 @@
 --
 -- Rex reads bindings and actions from this file, but keeps fonts, colors and
 -- other appearance settings in the app. Run "Apply Kitty Look" from the command
--- palette (cmd+shift+;) once per machine to set those; see look.lua.
+-- palette (cmd+shift+p) once per machine to set those; see look.lua.
 --
 -- After editing: `rex config check`, then `rex config reload`.
 
@@ -17,9 +17,10 @@ require("delayed_key")
 local bind = rex.bind
 
 -- == Scrollback ==============================================================
-bind("cmd+shift+p", "client.prompt.previous")
--- The next prompt is only on Rex's default, cmd+down: cmd+shift+n, which kitty
--- uses for it, makes a session on a host (see Sessions).
+-- cmd+up and cmd+down jump between prompts by default. kitty's keys for that,
+-- cmd+shift+p and cmd+shift+n, open the palette and make a session on a host. A
+-- jump bound to them ran their default instead: Rex seems to fall through to it
+-- when it can't jump, unless rex.unbind removes it.
 -- For plain scrollback, use Rex's own find (cmd+f) and copy mode (cmd+shift+c).
 bind("cmd+shift+y", "show_scrollback")
 bind("cmd+shift+k", "show_last_output")
@@ -106,4 +107,3 @@ bind("cmd+ctrl+w", "client.window.close")
 
 -- == Rex features whose default keys are taken above =========================
 bind("cmd+shift+o", "session.switch") -- was cmd+k
-bind("cmd+shift+;", "client.palette.toggle") -- was cmd+shift+p
