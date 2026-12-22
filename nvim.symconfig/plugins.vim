@@ -59,7 +59,7 @@ nnoremap gb <Cmd>GitGutterPreviewHunk<CR>
 " ide plugins
 if has('nvim')
   Plug 'github/copilot.vim'
-  inoremap <C-.> <Plug>(copilot-suggest)
+  imap <C-.> <Plug>(copilot-suggest)
   inoremap <M-.> <Esc>:Copilot panel<CR>
   let g:copilot_filetypes = { 'markdown': v:false, }
 
