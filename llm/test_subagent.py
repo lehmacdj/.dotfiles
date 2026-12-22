@@ -3,18 +3,40 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
-import stat
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SUBAGENT_BIN = REPO_ROOT / "bin" / "subagent"
+
+
+def load_subagent_module():
+    """Import bin/subagent, for what cannot be tested through the CLI."""
+    loader = importlib.machinery.SourceFileLoader(
+        "subagent_cli", str(SUBAGENT_BIN)
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module  # dataclasses look it up
+    # Keep __pycache__ out of bin/, which is on PATH.
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
+    return module
+
+
+subagent = load_subagent_module()
 
 
 FAKE_ACP_SCRIPT = r'''#!/usr/bin/env python3
@@ -543,9 +565,7 @@ for raw in sys.stdin:
 
 class SubagentTestBase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(
-            prefix="sa-", dir="/tmp"
-        )
+        self._tmp = tempfile.TemporaryDirectory(prefix="sa-")
         self.root = Path(self._tmp.name)
         self.state_dir = self.root / "state"
         self.data_dir = self.root / "data"
@@ -1237,6 +1257,52 @@ class AsyncAndControlTests(SubagentTestBase):
         )
         d3 = json.loads(r3.stdout)
         self.assertEqual(d3["model"], "sonnet")
+class AllowlistTests(unittest.TestCase):
+    # `allow` must be reviewed like the command it approves, `attach` is
+    # interactive, and `update` installs software.
+    NEEDS_APPROVAL = {"allow", "attach", "update"}
+
+    def test_agent_configs_allow_the_same_subcommands(self) -> None:
+        parser = subagent.build_parser()
+        [subparsers] = [
+            a
+            for a in parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        ]
+        expected = {
+            name for name in subparsers.choices if not name.startswith("_")
+        } - self.NEEDS_APPROVAL
+
+        def matches(pattern: str, path: str) -> set[str]:
+            config = json.loads((REPO_ROOT / path).read_text(encoding="utf-8"))
+            return {
+                m[1]
+                for rule in config["permissions"]["allow"]
+                if (m := re.fullmatch(pattern, rule))
+            }
+
+        # The rules are Starlark, whose syntax is a subset of Python's.
+        rules = ast.parse(
+            (REPO_ROOT / "llm/codex-rules/subagent.rules").read_text(
+                encoding="utf-8"
+            )
+        )
+        [rule] = [n for n in ast.walk(rules) if isinstance(n, ast.Call)]
+        pattern = next(k.value for k in rule.keywords if k.arg == "pattern")
+        program, codex = ast.literal_eval(pattern)
+        self.assertEqual(program, "subagent")
+
+        for config, allowed in {
+            "claude": matches(
+                r"Bash\(subagent (.*):\*\)", "llm/settings.json.symclaude"
+            ),
+            "agy": matches(
+                r"command\(subagent (.*)\)", "llm/agy-settings.json"
+            ),
+            "codex": set(codex),
+        }.items():
+            with self.subTest(config=config):
+                self.assertEqual(allowed, expected)
 
 
 if __name__ == "__main__":
