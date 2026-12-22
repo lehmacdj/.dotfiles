@@ -1,0 +1,95 @@
+-- Rex config that mirrors ../kitty.symconfig.
+-- Docs: https://www.superlogical.com/rex/docs/customize/config
+--
+-- Rex reads bindings and actions from this file, but keeps fonts, colors and
+-- other appearance settings in the app. Run "Apply Kitty Look" from the command
+-- palette (cmd+shift+;) once per machine to set those; see look.lua.
+--
+-- After editing: `rex config check`, then `rex config reload`.
+
+require("look")
+require("panes")
+require("navigation") -- cmd+h/j/k/l
+require("scrollback")
+require("hints")
+require("delayed_key")
+
+local bind = rex.bind
+
+-- == Scrollback ==============================================================
+bind("cmd+shift+p", "client.prompt.previous")
+bind("cmd+shift+n", "client.prompt.next")
+-- For plain scrollback, use Rex's own find (cmd+f) and copy mode (cmd+shift+c).
+bind("cmd+shift+y", "show_scrollback")
+bind("cmd+shift+k", "show_last_output")
+
+-- == Keyboard ================================================================
+-- Some CLI apps take raw keyboard input but don't treat ctrl+[ as escape
+bind("ctrl+[", "pane.send_key", { key = "escape" })
+bind("shift+backspace", "pane.send_key", { key = "backspace" })
+bind("alt+enter", "delayed_key")
+
+-- == Hints ===================================================================
+bind("cmd+o", "open_url")
+bind("cmd+g", "open_github_pr")
+bind("cmd+b", "paste_backticked")
+
+-- == Font size ===============================================================
+bind("cmd+shift+=", "font_step", { action = "client.font.increase" })
+bind("cmd+shift+-", "font_step", { action = "client.font.decrease" })
+bind("cmd+0", "client.font.reset")
+
+-- == Tabs ====================================================================
+-- cmd+1 to cmd+9 already go to tabs by default. Binding them would hide the
+-- tab number hints.
+bind("ctrl+tab", "last_tab")
+bind("cmd+ctrl+]", "client.tab.move.forward")
+bind("cmd+ctrl+[", "client.tab.move.backward")
+bind("cmd+s", "client.tab.rename")
+bind("cmd+ctrl+t", "pane.move_to_tab")
+
+-- == Splits ==================================================================
+bind("cmd+d", "pane.split", { direction = "auto" })
+bind("cmd+shift+d", "pane.split", { direction = "right" })
+bind("cmd+ctrl+d", "pane.split", { direction = "down" })
+-- like <C-z>, but the previous command keeps running
+bind("cmd+z", "split_over")
+
+bind("cmd+enter", "pane.zoom")
+bind("cmd+shift+enter", "pane.zoom")
+
+for key, direction in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
+  bind("cmd+ctrl+" .. key, "pane.move", { direction = direction })
+end
+-- I type this a lot on accident, and would rather it do nothing
+bind("cmd+shift+h", function() return true end)
+
+bind("cmd+r", "rotate_split")
+bind("cmd+ctrl+e", "swap_pane")
+
+-- == Resizing ================================================================
+bind("cmd+.", "even_split")
+bind("cmd+=", "grow_pane", { axis = "vertical", cells = 4 })
+bind("cmd+-", "grow_pane", { axis = "vertical", cells = -4 })
+bind("cmd+]", "grow_pane", { axis = "horizontal", cells = 4 })
+bind("cmd+[", "grow_pane", { axis = "horizontal", cells = -4 })
+
+-- Same keys as kitty's interactive resize: wider, narrower, taller, shorter,
+-- reset. Escape or q leaves.
+rex.mode("resize", { exclusive = true })
+bind("cmd+ctrl+r", "client.mode.enter", { name = "resize" })
+bind("resize/w", "grow_pane", { axis = "horizontal", cells = 1 })
+bind("resize/n", "grow_pane", { axis = "horizontal", cells = -1 })
+bind("resize/t", "grow_pane", { axis = "vertical", cells = 1 })
+bind("resize/s", "grow_pane", { axis = "vertical", cells = -1 })
+bind("resize/r", "pane.balance")
+bind("resize/q", "client.mode.exit")
+
+-- == Closing =================================================================
+bind("cmd+w", "pane.close")
+bind("cmd+shift+w", "client.tab.close")
+bind("cmd+ctrl+w", "client.window.close")
+
+-- == Rex features whose default keys are taken above =========================
+bind("cmd+shift+o", "session.switch") -- was cmd+k
+bind("cmd+shift+;", "client.palette.toggle") -- was cmd+shift+p

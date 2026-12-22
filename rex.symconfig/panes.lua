@@ -1,0 +1,223 @@
+-- Pane actions that kitty's splits layout has and Rex doesn't.
+
+local M = {}
+
+local TERMINAL = "com.superlogical.terminal"
+
+local function check(result, err)
+  if result == nil then error(err, 0) end
+  return result
+end
+M.check = check
+
+function M.focused(ctx)
+  if ctx.block_id == nil then error("No focused pane", 0) end
+  return ctx.block_id
+end
+
+-- The directory of the pane's foreground program, or nil.
+function M.cwd(block_id)
+  local reply = rex.block.call(TERMINAL, "process", { block_id = block_id })
+  return reply and reply.foreground and reply.foreground.cwd
+end
+
+local function first_leaf(node)
+  while node.split do node = node.split.before end
+  return node.block_id
+end
+
+-- Finds a pane in the current layouts. Returns its layer, its node, and the
+-- splits above it, outermost first. Each is { split, node, side }.
+local function locate(block_id)
+  local view = check(rex.session.view({}))
+  local function search(node, path)
+    if node.block_id == block_id then return node, path end
+    if not node.split then return nil end
+    for _, side in ipairs({ "before", "after" }) do
+      path[#path + 1] = { split = node.split, node = node, side = side }
+      local found = search(node.split[side], path)
+      if found then return found, path end
+      path[#path] = nil
+    end
+  end
+  for _, window in ipairs(view.windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      if layer.layout then
+        local node, path = search(layer.layout, {})
+        if node then return { window = window, layer = layer, node = node, path = path } end
+      end
+    end
+  end
+  error("The pane isn't in a tab", 0)
+end
+
+local function set_ratio(split, ratio)
+  check(rex.session.resize_pane({
+    direction = split.direction,
+    before_block_id = first_leaf(split.before),
+    after_block_id = first_leaf(split.after),
+    ratio = math.max(0.02, math.min(0.98, ratio)),
+  }))
+end
+
+-- == Resizing ================================================================
+
+rex.action({
+  name = "grow_pane",
+  title = "Grow or Shrink Pane",
+  category = "Pane",
+  description = "Makes the pane larger by a number of cells, or smaller if it's negative.",
+  args = { axis = "string", cells = "integer" },
+  repeats = true,
+  run = function(ctx, args)
+    local block_id = M.focused(ctx)
+    local at = locate(block_id)
+    for i = #at.path, 1, -1 do
+      local step = at.path[i]
+      if step.split.direction == args.axis then
+        local size = check(rex.block.call(TERMINAL, "size", { block_id = block_id }))
+        local horizontal = args.axis == "horizontal"
+        local cells = horizontal and size.cols or size.rows
+        local dimension = horizontal and 3 or 4
+        -- cells across the whole split, from this pane's share of it
+        local total = cells * step.node.rect[dimension] / at.node.rect[dimension]
+        local delta = args.cells / math.max(total, 1)
+        if step.side == "after" then delta = -delta end
+        set_ratio(step.split, step.split.ratio + delta)
+        return
+      end
+    end
+  end,
+})
+
+rex.action({
+  name = "even_split",
+  title = "Even Out Split",
+  category = "Pane",
+  run = function(ctx)
+    local path = locate(M.focused(ctx)).path
+    if #path > 0 then set_ratio(path[#path].split, 0.5) end
+  end,
+})
+
+-- == Splitting ===============================================================
+
+rex.action({
+  name = "split_over",
+  title = "Split Pane Down, Nearly Full Size",
+  category = "Pane",
+  run = function(ctx)
+    local block_id = M.focused(ctx)
+    check(rex.session.new_split({
+      anchor_id = block_id,
+      direction = "vertical",
+      side = "after",
+      ratio = 0.05,
+      focus = true,
+      layout = rex.layout.block({
+        flavor = "com.superlogical.terminal.shell",
+        options = { cwd = M.cwd(block_id) },
+      }),
+    }))
+  end,
+})
+
+-- == Rearranging =============================================================
+
+-- Flips the split around the focused pane between side by side and stacked.
+-- Rex can't change a split's direction, so this moves the sibling's panes one
+-- at a time into a new split and rebuilds their layout there.
+rex.action({
+  name = "rotate_split",
+  title = "Rotate Split",
+  category = "Pane",
+  run = function(ctx)
+    local block_id = M.focused(ctx)
+    local path = locate(block_id).path
+    if #path == 0 then return end
+    local parent = path[#path]
+    local sibling_side = parent.side == "before" and "after" or "before"
+    local sibling = parent.split[sibling_side]
+
+    local function place(moved, anchor, direction, side, ratio)
+      check(rex.session.move_block({
+        block_id = moved,
+        anchor_block_id = anchor,
+        direction = direction,
+        side = side,
+        ratio = ratio,
+      }))
+    end
+    -- `node`'s first pane is already in place and has all of node's space
+    local function rebuild(node)
+      if not node.split then return end
+      local split = node.split
+      place(first_leaf(split.after), first_leaf(split.before), split.direction, "after", split.ratio)
+      rebuild(split.before)
+      rebuild(split.after)
+    end
+
+    local flipped = parent.split.direction == "horizontal" and "vertical" or "horizontal"
+    place(first_leaf(sibling), block_id, flipped, sibling_side, parent.split.ratio)
+    rebuild(sibling)
+    check(rex.session.focus_block({ block_id = block_id }))
+  end,
+})
+
+rex.action({
+  name = "swap_pane",
+  title = "Swap Pane With…",
+  category = "Pane",
+  run = function(ctx)
+    local block_id = M.focused(ctx)
+    local items = {}
+    for _, block in ipairs(locate(block_id).layer.blocks or {}) do
+      if block.block_id ~= block_id then
+        local title = rex.block.call(TERMINAL, "title", { block_id = block.block_id })
+        items[#items + 1] = {
+          id = block.block_id,
+          title = title and title.title ~= "" and title.title or block.label,
+          subtitle = M.cwd(block.block_id),
+          icon = "terminal",
+        }
+      end
+    end
+    if #items == 0 then return end
+    -- with two panes there is nothing to choose
+    local other = #items == 1 and items[1].id or rex.ui.pick({ title = "Swap with", items = items })
+    if other then
+      check(rex.session.swap_blocks({ block_id = block_id, other_block_id = other }))
+    end
+  end,
+})
+
+-- == Tabs and font ===========================================================
+
+-- Switches to the previously active tab, so pressing it twice comes back.
+rex.action({
+  name = "last_tab",
+  title = "Go to Last Active Tab",
+  category = "Tab",
+  run = function(ctx)
+    local window_id = check(rex.session.view({})).active_window_id
+    check(rex.call("focus_history.reverse", {
+      session_id = ctx.session_id,
+      not_window_id = window_id,
+    }))
+  end,
+})
+
+-- Rex changes the size a point at a time; kitty.conf uses steps of 2.
+rex.action({
+  name = "font_step",
+  title = "Change Font Size by 2",
+  category = "View",
+  args = { action = "string" },
+  repeats = true,
+  run = function(_, args)
+    rex.client.queue(args.action)
+    rex.client.queue(args.action)
+  end,
+})
+
+return M
