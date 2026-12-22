@@ -35,6 +35,8 @@ setopt hist_fcntl_lock
 HISTSIZE=10000000
 SAVEHIST=10000000
 HISTFILE="${XDG_STATE_HOME:-$HOME/.local/state}/zsh/history"
+# zsh doesn't create the directory, and silently saves no history without it
+[[ -d ${HISTFILE:h} ]] || mkdir -p "${HISTFILE:h}"
 HISTORY_IGNORE="(ls|ll|bg|fg)"
 # this causes HISTORY_IGNORE to be applied whenever writing
 # thus adding to history ignore can delete entires that were previously saved
