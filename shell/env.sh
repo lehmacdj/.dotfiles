@@ -70,6 +70,7 @@ cond_path_add () {
 }
 
 # Homebrew
+export HOMEBREW_NO_ANALYTICS=1
 if [ -x /opt/homebrew/bin/brew ]; then
     _dotfiles_source_cached "brew-shellenv.$shell_string" \
         /opt/homebrew/bin/brew \
