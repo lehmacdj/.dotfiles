@@ -1,6 +1,3 @@
-" Eclim bindings
-nnoremap <LocalLeader>d <Cmd>JavaDocPreview<CR>
-nnoremap <LocalLeader>i <Cmd>JavaImportOrganize<CR>
 nnoremap <Leader>n <Cmd>lne<CR>
 nnoremap <Leader>N <Cmd>lNe<CR>
 

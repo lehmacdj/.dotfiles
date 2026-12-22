@@ -17,14 +17,3 @@ nnoremap <buffer> <LocalLeader>m <Cmd>make<CR>
 nnoremap <buffer> <LocalLeader>s <Cmd>VimtexCompile<CR>
 nnoremap <buffer> <LocalLeader>e <Cmd>VimtexErrors<CR>
 nnoremap <buffer> <LocalLeader>c <Cmd>!md5 %:r.pdf<CR>
-
-" let b:deoplete_omni_input_patterns = '\\(?:'
-"     \ .  '\w*cite\w*(?:\s*\[[^]]*\]){0,2}\s*{[^}]*'
-"     \ . '|\w*ref(?:\s*\{[^}]*|range\s*\{[^,}]*(?:}{)?)'
-"     \ . '|hyperref\s*\[[^]]*'
-"     \ . '|includegraphics\*?(?:\s*\[[^]]*\]){0,2}\s*\{[^}]*'
-"     \ . '|(?:include(?:only)?|input)\s*\{[^}]*'
-"     \ . '|\w*(gls|Gls|GLS)(pl)?\w*(\s*\[[^]]*\]){0,2}\s*\{[^}]*'
-"     \ . '|includepdf(\s*\[[^]]*\])?\s*\{[^}]*'
-"     \ . '|includestandalone(\s*\[[^]]*\])?\s*\{[^}]*'
-"     \ . ')'

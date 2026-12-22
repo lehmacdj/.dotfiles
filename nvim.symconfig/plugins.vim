@@ -202,9 +202,6 @@ let g:markdown_fenced_languages = [
   \ 'xml',
 \ ]
 if has('nvim')
-  " Plug 'OXY2DEV/markview.nvim'
-  " see my/markview.lua for discussion on why I currently have this disabled
-  " Defer 'require"my.markview".setup()'
   Plug 'wojciech-kulik/xcodebuild.nvim'
     \ | Plug 'MunifTanjim/nui.nvim'
   Defer 'require"xcodebuild".setup { xcodebuild_offline = { enabled = true } }'
