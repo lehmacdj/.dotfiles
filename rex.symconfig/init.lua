@@ -86,6 +86,13 @@ bind("resize/s", "grow_pane", { axis = "vertical", cells = -1 })
 bind("resize/r", "pane.balance")
 bind("resize/q", "client.mode.exit")
 
+-- == Resuming programs after a restart =======================================
+-- nvim reports this command, see nvim.symconfig/plugin/terminal-resume.lua. A
+-- session file is a script, so only trust the directory nvim saves them in.
+rex.set("resume.trust.nvim", {
+  command = { "nvim", "-S", rex.match.under("~/.local/state/nvim/terminal-resume") },
+})
+
 -- == Closing =================================================================
 bind("cmd+w", "pane.close")
 bind("cmd+shift+w", "client.tab.close")
