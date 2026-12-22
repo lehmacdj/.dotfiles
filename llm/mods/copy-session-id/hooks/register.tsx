@@ -12,6 +12,8 @@ const describeFailure = (
       return 'no clipboard tool is available here'
     case 'refused':
       return 'the copy was refused'
+    case 'unanswered':
+      return "the remote app didn't reply, so it may have been copied anyway"
   }
 }
 
