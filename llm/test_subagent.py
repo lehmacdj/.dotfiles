@@ -1370,6 +1370,27 @@ class NestedSessionTests(SubagentTestBase):
             lambda: self.statuses() == {"p": "stopped", "c": "stopped"}
         )
 
+    def test_idle_provider_crash_spares_busy_child(self) -> None:
+        r = self.run_cli(
+            ["spawn", "-w", "claude", "--name", "p", "--json", "hi"], check=True
+        )
+        parent = json.loads(r.stdout)["id"]
+        self.run_cli(
+            ["spawn", "claude", "--name", "c", "SLOW:2.5"],
+            extra_env={"SUBAGENT_PARENT": parent},
+            check=True,
+        )
+        lock = self.state_dir / "locks" / f"{parent}.worker.lock"
+        worker, provider = map(int, lock.read_text(encoding="utf-8").split())
+        os.kill(provider, signal.SIGKILL)
+        w = self.run_cli(["wait", "c", "--json"], check=True)
+        self.assertIn("done:SLOW:2.5", json.loads(w.stdout)["response"])
+        # The same worker starts the provider again for the next turn.
+        self.run_cli(["send", "-w", "p", "again"], check=True)
+        pids = [int(p) for p in lock.read_text(encoding="utf-8").split()]
+        self.assertEqual(pids[0], worker)
+        self.assertNotEqual(pids[1], provider)
+
     def test_stop_refuses_mid_turn_unless_forced(self) -> None:
         # The child is busy, so its idle parent must not be stopped either.
         r = self.run_cli(

@@ -4228,7 +4228,9 @@ class WorkerServer:
                 else:
                     return False
             if self.driver.proc is not None and not self.driver.is_alive():
-                return False
+                # Stay, because exiting would stop the sessions spawned from
+                # this one. The next turn starts the provider again.
+                self.driver.close()
         return True
 
     def run(self) -> None:
@@ -4283,8 +4285,6 @@ class WorkerServer:
                             error=err.message,
                             raw_error=err.detail,
                         )
-                    else:
-                        break
 
             self._prune_disconnected_waiters(readable)
 
