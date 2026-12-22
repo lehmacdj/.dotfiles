@@ -99,38 +99,6 @@ function mv_case_insensitive () {
 alias mv=mv_case_insensitive
 alias rn=mv_case_insensitive # rename to match ge's command
 
-# Recursively traverse directory tree for git repositories, run git command
-# e.g.
-#   gittree status
-#   gittree diff
-function gittree () {
-    if [ $# -lt 1 ]; then
-        echo "Usage: gittree <command>"
-        return 1
-    fi
-    local gitdirs
-    gitdirs="$(find . -type d -name .git)"
-    for gitdir in $gitdirs; do
-        # Display repository name in blue
-        repo=$(dirname "$gitdir")
-        echo -e "\033[34m$repo\033[0m"
-
-        # Run git command in the repositories directory
-        cd "$repo" && git "$@"
-        ret=$?
-
-        # Return to calling directory (ignore output)
-        cd - > /dev/null || return
-
-        # Abort if cd or git command fails
-        if [ $ret -ne 0 ]; then
-            return 1
-        fi
-
-        echo
-    done
-}
-
 # go up $1 directories in the hierarchy
 function up () {
     count="$1"
