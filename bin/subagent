@@ -533,10 +533,11 @@ def terminate_process_group(proc: subprocess.Popen[Any] | None) -> None:
         return
     pgid = proc.pid
     # Signal the whole group even if the leader already exited: a surviving
-    # descendant can still hold stdio pipes open.
+    # descendant can still hold stdio pipes open. macOS reports EPERM if only
+    # the leader is left and it exited but was not reaped yet.
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     if proc.poll() is None:
         try:
@@ -556,7 +557,7 @@ def terminate_process_group(proc: subprocess.Popen[Any] | None) -> None:
     if group_alive:
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         if proc.poll() is None:
             try:
@@ -4566,6 +4567,10 @@ class ConnectFailed(OSError):
     """Raised when connecting to a worker socket fails before sending data."""
 
 
+class WorkerClosed(SubagentError):
+    """Raised when a worker closes the connection without replying."""
+
+
 def query_worker(
     session_key: str,
     payload: dict[str, Any],
@@ -4585,7 +4590,7 @@ def query_worker(
         send_json_line(conn, payload)
         resp = recv_json_line(conn)
         if resp is None:
-            raise SubagentError(
+            raise WorkerClosed(
                 "subagent worker stopped or closed before replying", "EOF"
             )
         if str(resp.get("error")).startswith("unsupported worker request"):
@@ -4598,6 +4603,11 @@ def query_worker(
                 resp["error"],
             )
         return resp
+    except ConnectionError as exc:
+        raise WorkerClosed(
+            "subagent worker stopped or closed before replying",
+            errno.errorcode.get(exc.errno or 0, str(exc)),
+        ) from exc
     except socket.timeout as exc:
         raise SubagentError(
             f"timed out talking to worker after {timeout:g}s", "ETIMEDOUT"
@@ -5036,6 +5046,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 if not was_warm:
                     revive_worker()
 
+                def last_turn_id() -> str | None:
+                    return (load_turn_state(record.id) or {}).get("turn_id")
+
+                previous_turn_id = last_turn_id()
                 try:
                     result = dispatch_turn_on_worker(
                         session_key=record.id,
@@ -5044,7 +5058,13 @@ def cmd_send(args: argparse.Namespace) -> int:
                         effort=effort,
                         permission_timeout=args.permission_timeout,
                     )
-                except ConnectFailed:
+                except (ConnectFailed, WorkerClosed) as exc:
+                    # The worker was exiting. Send the prompt to a new one,
+                    # unless the old one still started a turn with it.
+                    if isinstance(exc, WorkerClosed) and (
+                        not was_warm or last_turn_id() != previous_turn_id
+                    ):
+                        raise
                     if not was_warm:
                         raise SubagentError(
                             f"could not connect to {record.provider} worker",

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -1278,6 +1279,35 @@ class AsyncAndControlTests(SubagentTestBase):
         elapsed = time.monotonic() - t0
         self.assertNotEqual(r_leak.returncode, 0)
         self.assertLess(elapsed, 6.0)
+
+    def test_send_to_exiting_worker_is_delivered(self) -> None:
+        r = self.run_cli(
+            ["spawn", "-w", "claude", "--name", "ex", "--json", "hi"], check=True
+        )
+        session = json.loads(r.stdout)["id"]
+        lock = self.state_dir / "locks" / f"{session}.worker.lock"
+        pid = int(lock.read_text(encoding="utf-8").split()[0])
+        # While the worker is suspended, send connects but gets no reply. The
+        # worker then exits before it reads the request.
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            send = subprocess.Popen(
+                [sys.executable, str(SUBAGENT_BIN), "send", "-w", "ex", "again"],
+                cwd=str(self.work_dir),
+                env=self.base_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(1.0)
+        finally:
+            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGCONT)
+        out, err = send.communicate(timeout=20)
+        self.assertEqual(send.returncode, 0, err)
+        self.assertIn("reply:again", out)
+        prompts = [t.get("prompt") for t in self.read_traces()]
+        self.assertEqual(prompts.count("again"), 1)
 
     def test_failed_turn_prints_partial_response(self) -> None:
         # A failed first turn removes the session, so there is no header.
