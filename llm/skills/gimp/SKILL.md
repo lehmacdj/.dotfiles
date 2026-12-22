@@ -152,6 +152,6 @@ Each output PNG has a canvas equal to the layer's bounding box. Works for both r
 ```
 
 Workflow:
-1. Run the listing recipe first to discover the available layer names. If the user gave a pattern (e.g. "ending in `_sticker`"), filter the list and confirm the targets before exporting.
+1. Run the listing recipe first to discover the available layer names. If the user gave a pattern (e.g. "ending in `_sticker`"), filter the list and check the list before exporting.
 2. Substitute `INPUT`, `OUTDIR`, `NAMES`, run with a `timeout` scaled to `~6 × len(NAMES)` plus a few seconds.
 3. `script-fu-Warning: exported <name> (WxH)` lines confirm each output.
