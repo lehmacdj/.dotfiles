@@ -45,18 +45,6 @@
           }
         ]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "test -d .jj && jj fix || true",
-            "timeout": 30,
-            "statusMessage": "Running jj fix..."
-          }
-        ]
-      }
     ]
   },
   "statusLine": {
