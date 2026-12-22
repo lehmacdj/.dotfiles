@@ -4790,7 +4790,8 @@ def emit_turn_output(
         err = result.get("error") or f"{provider} subagent failed"
         raw = result.get("raw_error")
         detail = f" ({raw})" if raw else ""
-        print(f"error: {err}{detail}", file=sys.stderr)
+        source = f"{record.id}: " if record is not None else ""
+        print(f"error: {source}{err}{detail}", file=sys.stderr)
 
     body = str(result.get("response") or "")
     stopped = result.get("raw_error") == WORKER_STOPPED
