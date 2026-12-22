@@ -1462,8 +1462,12 @@ class InternalsTests(SubagentTestBase):
         def serve() -> None:
             time.sleep(delay)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-                srv.bind(str(subagent.socket_path(record.id)))
+                # Listen before the socket appears under its real name, so that
+                # whoever waits for the file can connect to it.
+                path = subagent.socket_path(record.id)
+                srv.bind(f"{path}.tmp")
                 srv.listen(1)
+                os.rename(f"{path}.tmp", path)
                 conn, _ = srv.accept()
                 with conn:
                     subagent.recv_json_line(conn)
