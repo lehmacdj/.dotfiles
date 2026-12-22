@@ -2,7 +2,10 @@
 let s:color_column_old = 0
 function! my#misc#ToggleColorColumn() abort
   let l:tmp = &colorcolumn
-  windo let &colorcolumn = s:color_column_old
+  " not windo, because that ends in the last window
+  for l:window in range(1, winnr('$'))
+    call setwinvar(l:window, '&colorcolumn', s:color_column_old)
+  endfor
   let s:color_column_old = l:tmp
 endfunction
 
