@@ -3,7 +3,6 @@
 
 # Minimal Applications
 cask 'firefox'
-brew 'kitty' # terminal
 cask '1password'
 
 # Utilities
@@ -11,13 +10,15 @@ brew 'bash'
 brew 'zsh'
 brew 'fzf'
 brew 'git'
+brew 'jj'
+brew 'tmux'
+brew 'reattach-to-user-namespace' # used by tmux-osx.conf
 brew 'rg'
 brew 'fd'
 brew 'jq'
 brew 'wget'
 brew 'tree'
 brew 'coreutils'
-tap 'neovim/homebrew-neovim'
 brew 'neovim'
 brew 'ssh-copy-id'
 brew 'unar'
@@ -29,7 +30,6 @@ brew 'librsvg' # needed for svg -> raster conversion with imagemagick
 brew 'imagemagick'
 
 # Fonts
-tap 'homebrew/cask-fonts'
 cask 'font-hack-nerd-font'
 
 # Media & Extra Applications
@@ -50,10 +50,5 @@ brew 'bash-completion'
 brew 'zsh-completions'
 
 # Quicklook -- make quicklook better / more useful
+# only app extensions: macOS 15 dropped support for .qlgenerator plugins
 cask 'qlmarkdown'
-cask 'quicklook-json'
-cask 'qlprettypatch'
-cask 'quicklook-csv'
-cask 'qlimagesize'
-cask 'webpquicklook'
-cask 'qlstephen' # arbitrary text file ql utility
