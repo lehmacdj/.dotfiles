@@ -1,6 +1,6 @@
 #!/opt/homebrew/bin/bash -l
 # This is a script that is expected to run from a macOS launch agent; thus we
-# use an interactive shell so it reads our environment config to get access to
+# use a login shell so it reads our environment config to get access to
 # commands etc.
 set -euo pipefail
 
@@ -17,25 +17,29 @@ fi
 log_name="$1"
 repo_dir="$2"
 bookmark="$3"
+shift 3
 
 push=
-if [ $# -ge 4 ] && [ "$4" = "--push" ]; then
-    push=1
-    shift
-fi
-
-pre_command=
-if [ $# -ge 4 ] && [ "$4" = "--pre-command" ]; then
-    if [ $# -lt 5 ]; then
-        >&2 echo "error: --pre-command requires at least one argument"
-        usage_info
-    fi
-    pre_command="$5"
-    shift
-elif [ $# -ge 4 ]; then
-    >&2 echo "error: unrecognized flag"
-    usage_info
-fi
+pre_command=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --push)
+            push=1
+            shift;;
+        --pre-command)
+            shift
+            if [ $# -eq 0 ]; then
+                >&2 echo "error: --pre-command requires at least one argument"
+                usage_info
+            fi
+            # everything that is left is the command and its arguments
+            pre_command=("$@")
+            break;;
+        *)
+            >&2 echo "error: unrecognized flag: $1"
+            usage_info;;
+    esac
+done
 
 printf "Starting autocommit of %s. The date is: " "$log_name"
 date -Iseconds
@@ -70,8 +74,8 @@ retry() {
 }
 
 # we might have a pre_command to run
-if [ -n "$pre_command" ]; then
-    "$pre_command" "$@"
+if [ "${#pre_command[@]}" -gt 0 ]; then
+    "${pre_command[@]}"
 fi
 
 # check that there are changes and that the message is non-empty

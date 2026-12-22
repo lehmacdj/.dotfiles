@@ -5,11 +5,11 @@
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
-    echo 'Creates a directory path if it doesn'"'"'t already exist, returning it for further use'
-    echo 'usage: dir <dir-name>'
+    >&2 echo 'Creates a directory path if it doesn'"'"'t already exist, returning it for further use'
+    >&2 echo 'usage: dir <dir-name>'
     # shellcheck disable=2016
-    echo 'example: mv file "$(dir <dir-name>)"'
-    return 1
+    >&2 echo 'example: mv file "$(dir <dir-name>)"'
+    exit 1
 fi
 mkdir -p "$1"
 echo "$1"
