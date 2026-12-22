@@ -5,9 +5,18 @@
 # (which restores trunk() and normal push behavior).
 set -euo pipefail
 
+# In checkouts where origin is upstream and the fork is a remote named "fork"
+# this would push to upstream, so insist on the layout described above.
+if ! jj git remote list | grep -q '^upstream '; then
+  >&2 echo "jj push-fork: no remote named upstream; expected origin to be the" \
+    "fork and upstream the original repo"
+  exit 1
+fi
+
 # already tracked is fine; a missing main@upstream makes the next step fail
 jj bookmark track main --remote upstream || true
 # jj only pushes a new bookmark to a remote where it is tracked
 jj bookmark track main --remote origin
+jj-gitleaks main
 jj git push --remote origin --bookmark main
 jj bookmark untrack main --remote upstream
