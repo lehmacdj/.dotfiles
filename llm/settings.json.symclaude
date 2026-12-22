@@ -33,7 +33,6 @@
     ],
     "defaultMode": "auto"
   },
-  "model": "opus",
   "hooks": {
     "PreToolUse": [
       {
@@ -75,12 +74,6 @@
   "sandbox": {
     "enabled": true,
     "autoAllowBashIfSandboxed": true,
-    "excludedCommands": [
-      "subagent",
-      "subagent *",
-      "op",
-      "op *"
-    ],
     "network": {
       "allowLocalBinding": true,
       "allowMachLookup": [
@@ -98,7 +91,13 @@
         "~/Library/Logs/CoreSimulator",
         "~/Library/Caches/com.apple.dt.xcodebuild"
       ]
-    }
+    },
+    "excludedCommands": [
+      "subagent",
+      "subagent *",
+      "op",
+      "op *"
+    ]
   },
   "feedbackDrafts": "off",
   "modelSettings": {
