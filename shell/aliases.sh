@@ -120,7 +120,7 @@ function gittree () {
         ret=$?
 
         # Return to calling directory (ignore output)
-        cd - > /dev/null || exit
+        cd - > /dev/null || return
 
         # Abort if cd or git command fails
         if [ $ret -ne 0 ]; then
@@ -180,7 +180,7 @@ function root () {
 # cd to the realpath of the current path
 # Depends on gnu-realpath
 function real () {
-    cd "$(realpath "$PWD")" || exit
+    cd "$(realpath "$PWD")" || return
 }
 
 # source the local aliases file (the file is "local_aliases.sh")
@@ -190,7 +190,7 @@ function alias_local () {
         source "local_aliases.sh"
     else
         echo "no local alias file available for sourcing!"
-        exit 1
+        return 1
     fi
 }
 alias al=alias_local
@@ -414,7 +414,10 @@ function st () {
 # Unfortunately this is relatively frequently necessary when Xcode ends up with
 # a broken cache and starts producing weird errors
 ddd () {
-  read -r "REPLY?Are you sure you want to delete all Xcode Derived Data? "
+  # the prompt is printed separately because read's prompt option differs
+  # between bash (-p) and zsh ("var?prompt")
+  printf 'Are you sure you want to delete all Xcode Derived Data? '
+  read -r REPLY
   if [[ $REPLY =~ ^[Yy]$ ]]
   then
     rm -rf ~/Library/Developer/Xcode/DerivedData

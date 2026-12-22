@@ -3,7 +3,7 @@ alias -g @bg='@silent & disown'
 
 # Goes to a section of the man pages for zsh in vim
 function zman () {
-  MANPAGER="$MANPAGER +'/^\\s*$1" man zshall
+  MANPAGER="$MANPAGER +'/^\\s*$1'" man zshall
 }
 
 # convert a binary string to a hexadecimal string

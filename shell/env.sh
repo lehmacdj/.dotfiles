@@ -65,7 +65,7 @@ _dotfiles_source_cached() {
 
 # Path configuration
 cond_path_add () {
-    [ -n "$1" ] || (echo "cond_path_add requires 1 argument"; exit 1)
+    [ -n "$1" ] || { echo "cond_path_add requires 1 argument" >&2; return 1; }
     [ -d "$1" ] && PATH="$1:$PATH"
 }
 
@@ -94,7 +94,7 @@ cond_path_add "$DOTFILES/git.symconfig/bin"
 cond_path_add "$HOME/go/bin"
 
 # OPAM configuration
-source "/Users/devin/.opam/opam-init/init.$shell_string" >/dev/null 2>&1 || true
+source "$HOME/.opam/opam-init/init.$shell_string" >/dev/null 2>&1 || true
 
 # Haskell
 cond_path_add "$HOME/.ghcup/bin"
@@ -112,7 +112,6 @@ if [ -d "$HOME"/Library/Python ]; then
 fi
 
 # Windows (WSL) things
-[ -d /mnt/c/Windows ] || export WINDIR=/mnt/c/Windows
 cond_path_add "/mnt/c/ProgramData/chocolatey/bin" # chocolatey installations
 cond_path_add "/mnt/c/Windows/System32" # cmd.exe
 cond_path_add "/mnt/c/Windows/System32/WindowsPowerShell/v1.0" # powershell.exe
@@ -121,8 +120,8 @@ cond_path_add "/mnt/c/Windows/System32/WindowsPowerShell/v1.0" # powershell.exe
 cond_path_add "$HOME/.dotnet/tools"
 
 # Nix setup
-if [ -e /Users/devin/.nix-profile/etc/profile.d/nix.sh ]; then
-    source /Users/devin/.nix-profile/etc/profile.d/nix.sh
+if [ -e "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
+    source "$HOME/.nix-profile/etc/profile.d/nix.sh"
 fi
 
 # setup rbenv
@@ -178,10 +177,9 @@ if test "$EDITOR" = 'nvim'; then
 fi
 
 # fpath is a path for files containing function definitions; this includes
-# completion functions for zsh, and it must be set before compinit is called
-# (most likely by antigen).
+# completion functions for zsh, and it must be set before compinit is called.
 cond_fpath_add () {
-    [ -n "$1" ] || { echo "cond_fpath_add requires 1 argument"; exit 1; }
+    [ -n "$1" ] || { echo "cond_fpath_add requires 1 argument" >&2; return 1; }
     [ -d "$1" ] && FPATH="$1:$FPATH"
 }
 
