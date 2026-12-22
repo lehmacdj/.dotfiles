@@ -18,7 +18,8 @@ local bind = rex.bind
 
 -- == Scrollback ==============================================================
 bind("cmd+shift+p", "client.prompt.previous")
-bind("cmd+shift+n", "client.prompt.next")
+-- The next prompt is only on Rex's default, cmd+down: cmd+shift+n, which kitty
+-- uses for it, makes a session on a host (see Sessions).
 -- For plain scrollback, use Rex's own find (cmd+f) and copy mode (cmd+shift+c).
 bind("cmd+shift+y", "show_scrollback")
 bind("cmd+shift+k", "show_last_output")
@@ -38,6 +39,11 @@ bind("cmd+b", "paste_backticked")
 bind("cmd+shift+=", "font_step", { action = "client.font.increase" })
 bind("cmd+shift+-", "font_step", { action = "client.font.decrease" })
 bind("cmd+0", "client.font.reset")
+
+-- == Sessions ================================================================
+-- Asks which host to use. By default this is cmd+alt+n, and cmd+shift+n makes a
+-- new window.
+bind("cmd+shift+n", "session.new.on_host")
 
 -- == Tabs ====================================================================
 -- cmd+1 to cmd+9 already go to tabs by default. Binding them would hide the
