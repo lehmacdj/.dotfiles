@@ -29,6 +29,10 @@ bind("cmd+shift+k", "show_last_output")
 -- Some CLI apps take raw keyboard input but don't treat ctrl+[ as escape
 bind("ctrl+[", "pane.send_key", { key = "escape" })
 bind("shift+backspace", "pane.send_key", { key = "backspace" })
+-- Under xterm's modifyOtherKeys, which apps such as vim opt in to, Rex sends
+-- shift+space as CSI 27;2;32~, and some apps don't read that as a space.
+-- kitty has no modifyOtherKeys, so it always sends a plain space.
+bind("shift+space", "pane.send_key", { key = "space" })
 bind("alt+enter", "delayed_key")
 
 -- == Hints ===================================================================
