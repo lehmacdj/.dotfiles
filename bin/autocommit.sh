@@ -78,22 +78,19 @@ if [ "${#pre_command[@]}" -gt 0 ]; then
     "${pre_command[@]}"
 fi
 
-# check that there are changes and that the message is non-empty
 if [ "$(jj show --template 'description' --no-patch | wc -c)" -ne 0 ]; then
     >&2 echo "Current description isn't empty; skipping + creating new change"
     jj new
-    exit 0
-fi
-if [ "$(jj diff --name-only | wc -l)" -eq 0 ]; then
+elif [ "$(jj diff --name-only | wc -l)" -eq 0 ]; then
     >&2 echo "Current change is empty; skipping"
-    exit 0
+else
+    # rename the revision; move the bookmark;
+    retry jj desc -m "autocommit of changes from the past day"
+    retry jj bookmark move "$bookmark" --to=@
+    retry jj new
 fi
 
-# rename the revision; move the bookmark;
-retry jj desc -m "autocommit of changes from the past day"
-retry jj bookmark move "$bookmark" --to=@
+# push even if there was nothing to commit: an earlier push may have failed
 if [ -n "$push" ]; then
-    retry jj git push || retry jj new
-else
-    retry jj new
+    retry jj git push
 fi
