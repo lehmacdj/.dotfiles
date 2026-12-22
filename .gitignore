@@ -7,7 +7,6 @@ nvim.symconfig/local.vim
 .nvimlog
 # from 0.12+ I think
 nvim.log
-'!.utf-8.spl'
 
 # zsh
 zsh/.*
@@ -20,11 +19,6 @@ zsh/cache/
 
 # we want to ignore this because we only use this for fresh install
 Brewfile.lock.json
-
-# git template stuff is generally only going to be company/device specific
-git.symconfig/template/*
-# but I do have one pre-commit hook that is fast enough for me to like
-!git.symconfig/template/hooks/pre-commit
 
 # this seems to have some keys in it and probably doesn't want to be public
 git.symconfig/gh.symconfig/hosts.yml

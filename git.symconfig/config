@@ -31,13 +31,16 @@
   cmd = nvim -d $LOCAL $REMOTE $MERGED -c '$wincmd w' -c '$wincmd J'
 [init]
   defaultBranch = main
-  templateDir = ~/.config/git/template
 [hook "gitleaks"]
   # block commits that add secrets, in every repo. Config-based hooks run
   # alongside a repo's own hooks (unlike a global core.hooksPath).
   # Opt a repo out with `git config hook.gitleaks.enabled false`
   event = pre-commit
   command = gitleaks git --pre-commit --staged --redact --verbose --no-banner --log-level warn
+[hook "conflict-markers"]
+  # block commits that add conflict markers
+  event = pre-commit
+  command = ~/.dotfiles/git.symconfig/bin/git-check-conflict-markers
 [rebase]
   autosquash = true
   # don't flatten merges (i.e. makes --rebase-merges the default for git rebase)

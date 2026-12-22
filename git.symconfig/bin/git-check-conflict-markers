@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Fail if the staged changes add merge conflict markers. Run before every
+# commit by `[hook "conflict-markers"]` in git.symconfig/config.
+#
+# This is the only check besides gitleaks that I want at commit time; slower
+# pre-commit hooks that work requires/suggests I run as pre-push instead.
+set -euo pipefail
+
+# Only look at added lines of the index, so that neither untracked files nor
+# unstaged edits matter. `=======` alone isn't checked: it is also a valid
+# Markdown/RST heading underline, and conflicts always have the other markers.
+found="$(
+  git diff --cached --no-color --no-ext-diff --unified=0 --src-prefix=a/ \
+    --dst-prefix=b/ | awk '
+      /^\+\+\+ / { file = $0; sub(/^\+\+\+ (b\/)?/, "", file) }
+      /^\+(<<<<<<<|>>>>>>>)( |$)/ { print "  " file ": " substr($0, 2) }
+    '
+)"
+if [ -n "$found" ]; then
+  >&2 echo "pre-commit: conflict markers found; aborting commit"
+  >&2 echo "$found"
+  exit 1
+fi
