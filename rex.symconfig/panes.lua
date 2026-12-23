@@ -225,29 +225,102 @@ rex.action({
   end,
 })
 
+local function find_window(view, window_id)
+  for _, window in ipairs(view.windows or {}) do
+    if window.window_id == window_id then return window end
+  end
+end
+
+local function has_session(client, session_id)
+  for _, sid in ipairs(client.session_ids or {}) do
+    if sid == session_id then return true end
+  end
+  return false
+end
+
+-- Finds this app's client_id on a remote server. Inside an action for a remote
+-- session, ctx.client_id is the app's client on the local server, while Rex
+-- scopes client.perform("session.select", ...) to the server that sent it.
+local function remote_client_id(ctx)
+  local inspected = rex.client.inspect({ client_id = ctx.client_id })
+  local label = inspected and inspected.client and inspected.client.info
+    and inspected.client.info.label
+  local list = rex.call("client.list")
+  local fallback
+  for _, c in ipairs(list and list.clients or {}) do
+    local info = c.info
+    if c.connection_state == "connected" and info and info.kind == "app" then
+      local attached = ctx.session_id and has_session(c, ctx.session_id)
+      if label and info.label == label then
+        if attached then return c.client_id end
+        fallback = fallback or c.client_id
+      elseif not label and attached then
+        fallback = fallback or c.client_id
+      end
+    end
+  end
+  return fallback
+end
+
+-- On a remote session, send client.perform through the session's server over
+-- the app's already-open connection rather than spawning a CLI connection.
+local function select_on_remote(ctx, session_id, window_id, wait_mode)
+  local cid = remote_client_id(ctx)
+  if not cid then
+    if window_id then
+      rex.session.focus_window({
+        session_id = session_id,
+        window_id = window_id,
+      })
+    end
+    return
+  end
+  local target = { session_id = session_id }
+  if window_id then target.window_id = window_id end
+  if wait_mode == "session" then
+    check(rex.call("client.perform", {
+      client_id = cid,
+      action = "session.select",
+      args = target,
+      timeout_ms = 6000,
+    }))
+    return
+  end
+  local deadline = os.time() + 5
+  for _ = 1, 100 do
+    check(rex.call("client.perform", {
+      client_id = cid,
+      action = "session.select",
+      args = target,
+      timeout_ms = 2000,
+    }))
+    local view = rex.session.view({ session_id = session_id })
+    if not view or view.active_window_id == window_id
+      or not find_window(view, window_id) then
+      return
+    end
+    if os.time() >= deadline then break end
+  end
+  error("Rex didn't switch to the new tab", 0)
+end
+
 -- The app has to do the switching: with `focus = true` the server makes the tab
 -- active, but the app doesn't give it keyboard focus. The app silently ignores
--- session.select for a tab or session it hasn't loaded yet, and nothing reports
--- when it has, so a script asks until the target is ready. It runs outside the
--- action, because the app may not be able to switch while it waits for the
--- action to return.
-local select_target = [=[
+-- session.select for a tab it hasn't loaded yet, and nothing reports when it
+-- has, so ask until the target is active. On a local session this runs outside
+-- the action, because client.action and session.focus_window share the local
+-- connection's ordered queue.
+local select_local = [=[
 local target = { session_id = rex.args.session }
 if rex.args.window ~= "" then target.window_id = rex.args.window end
-local srv = rex.args.server ~= "" and rex.server(rex.args.server) or rex
-if rex.args.server ~= "" then
-  pcall(srv.call, "session.attach", { session_id = target.session_id })
-end
 if rex.args.wait == "session" then
   for _ = 1, 200 do
-    local list = srv.call("session.list_clients", {
+    local list = rex.call("session.list_clients", {
       session_id = target.session_id,
     })
     if not list then return end
     for _, c in ipairs(list.clients or {}) do
-      local matched = rex.args.server == "" and c.client_id == rex.args.client
-        or (rex.args.server ~= "" and c.info and c.info.kind == "app")
-      if matched then
+      if c.client_id == rex.args.client then
         rex.sleep(0.05)
         rex.client.queue("session.select", target)
         return
@@ -260,7 +333,7 @@ if rex.args.wait == "session" then
 end
 for _ = 1, 500 do
   rex.client.queue("session.select", target)
-  local view = srv.session.view({ session_id = target.session_id })
+  local view = rex.session.view({ session_id = target.session_id })
   if not view or view.active_window_id == target.window_id then return end
   rex.sleep(0.01)
 end
@@ -269,23 +342,19 @@ error("Rex didn't switch to the new tab", 0)
 
 local function select_in_app(ctx, session_id, window_id, wait_mode)
   if not ctx.client_id then return end
-  local argv = {
+  if ctx.server then
+    select_on_remote(ctx, session_id, window_id, wait_mode)
+    return
+  end
+  check(rex.exec.start({
     -- the server that runs this is the rex binary, which may not be on PATH
     "/bin/sh", "-c", 'exec "$(ps -o comm= -p $PPID)" "$@"', "sh",
-    "-C", ctx.client_id, "do",
-  }
-  if not ctx.server then
-    argv[#argv + 1] = "-s"
-    argv[#argv + 1] = session_id
-  end
-  argv[#argv + 1] = "-e"
-  argv[#argv + 1] = select_target
-  argv[#argv + 1] = "session=" .. session_id
-  argv[#argv + 1] = "window=" .. (window_id or "")
-  argv[#argv + 1] = "server=" .. (ctx.server or "")
-  argv[#argv + 1] = "client=" .. ctx.client_id
-  argv[#argv + 1] = "wait=" .. (wait_mode or "window")
-  check(rex.exec.start(argv, { detach = true }))
+    "-C", ctx.client_id, "do", "-s", session_id, "-e", select_local,
+    "session=" .. session_id,
+    "window=" .. (window_id or ""),
+    "client=" .. ctx.client_id,
+    "wait=" .. (wait_mode or "window"),
+  }, { detach = true }))
 end
 
 -- Prefers the window's focused block if it is tiled, so a floating overlay
@@ -351,12 +420,6 @@ local function isolate_pane(session_id, block_id)
   rex.call("block.close", { session_id = session_id, block_id = placeholder })
   if moved == nil then error(err, 0) end
   return tmp.window_id
-end
-
-local function find_window(view, window_id)
-  for _, window in ipairs(view.windows or {}) do
-    if window.window_id == window_id then return window end
-  end
 end
 
 -- Rex's own pane.move_to_tab only lists tabs in the current session, and moving
