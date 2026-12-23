@@ -4,8 +4,9 @@
 #
 # Shared definitions:
 # - Path formatting: shell/format-path.sh (parallel: nvim.symconfig/lua/my/title.lua)
-# - jj revset/template aliases `tug_from()` and `format_bookmark_name(commit, bookmark)`:
-#   jj.symconfig/config.toml (also used by bin/jj-tug)
+# - jj revset/template aliases `tug_from()`, `tug_pending()` and
+#   `format_bookmark_name(commit, bookmark)`: jj.symconfig/config.toml
+#   (`tug_from()` is also used by bin/jj-tug)
 
 zmodload -F zsh/datetime p:EPOCHREALTIME
 zmodload -F zsh/parameter p:jobstates
@@ -219,20 +220,22 @@ _prompt_jj_key() {
 _prompt_worker_jj() {
   emulate -L zsh
   local root=$1 out line
-  local -i dirty=0 described=0 unpushed=0 conflict=0
+  local -i behind=0 dirty=0 described=0 unpushed=0 conflict=0
   local -a bookmarks=()
 
-  # Uses shared `tug_from()` and `format_bookmark_name(commit, bookmark)`
-  # from jj.symconfig/config.toml; falls back to alias-free query if unavailable.
+  # Uses shared `tug_from()`, `tug_pending()` and
+  # `format_bookmark_name(commit, bookmark)` from jj.symconfig/config.toml;
+  # falls back to alias-free query (without ↑) if unavailable.
   local tmpl='if(current_working_copy && !empty && !description, "D\n")'
   tmpl+=' ++ if(current_working_copy && description, "N\n")'
   tmpl+=' ++ if(current_working_copy && conflict, "C\n")'
   tmpl+=' ++ remote_bookmarks.map(|b| if(b.tracked() && b.remote() != "git" && !b.synced(), "U\n")).join("")'
+  tmpl+=' ++ if(self.contained_in("tug_pending()"), "T\n")'
   tmpl+=' ++ if(self.contained_in("tug_from()"), local_bookmarks.map(|b| "B:" ++ format_bookmark_name(self, b) ++ "\n").join(""))'
 
   if ! out=$(jj --no-pager --ignore-working-copy --color=never -R "$root" \
       log --no-graph \
-      -r '@ | tracked_remote_bookmarks() | tug_from()' \
+      -r '@ | tracked_remote_bookmarks() | tug_from() | heads(tug_pending())' \
       -T "$tmpl" 2>/dev/null); then
     local fb='if(current_working_copy && !empty && !description, "D\n")'
     fb+=' ++ if(current_working_copy && description, "N\n")'
@@ -251,13 +254,16 @@ _prompt_worker_jj() {
       D)   dirty=1 ;;
       N)   described=1 ;;
       U)   unpushed=1 ;;
+      T)   behind=1 ;;
       B:*) bookmarks+=("${line#B:}") ;;
     esac
   done
 
+  # ↑ when `jj tug` would move the bookmark up;
   # ● (as for unstaged changes in git) when @ is an undescribed commit with
   # changes; ~ when @ has a description, i.e. a named commit is being edited
   local flags=""
+  (( behind )) && flags+="↑"
   (( dirty )) && flags+="●"
   (( described )) && flags+="~"
   (( unpushed )) && flags+="*"

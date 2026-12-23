@@ -74,6 +74,12 @@ merge-tool-edits-conflict-markers = true
 'push_point()' = "coalesce(roots(unpushable() & mutable()) & ::@, @)"
 # bookmarks targeted by `jj tug` (shared by bin/jj-tug and zsh/prompt.zsh)
 'tug_from()' = 'heads(::push_point() & bookmarks())'
+# commits `jj tug` would move a bookmark past; empty when there is nothing to
+# tug. Goes up to @- even past private commits, since `jj tug` rebases those out
+# of the way, but includes @ only if nothing below it is unpushable, i.e. when
+# it is the push_point(). x::y rather than x..y because x..y is all of history
+# in a repo without bookmarks.
+'tug_pending()' = '(tug_from()::(@- | push_point())) ~ tug_from() ~ unpushable()'
 'no_description()' = "description(regex:'^$')"
 # commits that would be removed if we left them to edit something else
 'ephemeral()' = "no_description() & empty()"

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Shared revset alias defined in jj.symconfig/config.toml (also used by
-# zsh/prompt.zsh).
+# zsh/prompt.zsh). The prompt shows when there is something to tug using
+# tug_pending(), defined there too: keep it in sync with what this script moves.
 from="tug_from()"
 to="coalesce(push_point() ~ unpushable(), push_point()- ~ unpushable() & bookmarks()::)"
 
