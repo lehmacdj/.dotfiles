@@ -260,11 +260,11 @@ _prompt_worker_jj() {
   done
 
   # ↑ when `jj tug` would move the bookmark up;
-  # ● (as for unstaged changes in git) when @ is an undescribed commit with
+  # • (as for unstaged changes in git) when @ is an undescribed commit with
   # changes; ~ when @ has a description, i.e. a named commit is being edited
   local flags=""
   (( behind )) && flags+="↑"
-  (( dirty )) && flags+="●"
+  (( dirty )) && flags+="•"
   (( described )) && flags+="~"
   (( unpushed )) && flags+="*"
 
@@ -329,9 +329,9 @@ _prompt_worker_git() {
     branch="${branch[1,$((max - 1))]}…"
   fi
 
-  # ● unstaged or untracked changes, + staged changes (both can show)
+  # • unstaged or untracked changes, + staged changes (both can show)
   local flags=""
-  (( unstaged )) && flags+="●"
+  (( unstaged )) && flags+="•"
   (( staged )) && flags+="+"
   (( unpushed )) && flags+="*"
   _prompt_format_vcs "$branch" "$flags" "$conflict"
