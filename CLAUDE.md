@@ -12,8 +12,9 @@ Files may be in any subdirectory of the repo; this is used to organize config fi
 After adding, renaming, moving, or removing any `.sym*` file, run `./install` to
 update the symlinks — don't hand-create them with `ln`. `install` is idempotent.
 Roughly, a plain run also removes stale links, sets macOS keybindings, and merges
-agent configs that can't be symlinked (Codex, Antigravity, MCP servers); it does
-not touch Homebrew (that's `--all`).
+agent configs that can't be symlinked (Codex, Antigravity, MCP servers, and the
+Claude Code preferences that only `~/.claude.json` can hold); it does not touch
+Homebrew (that's `--all`).
 
 ## Scripts
 `bin/` is on `PATH`: an executable placed there is available as a command

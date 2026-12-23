@@ -277,7 +277,7 @@ else
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    log 0 "python3 is not installed; skipping Antigravity config and MCP servers"
+    log 0 "python3 is not installed; skipping Claude, Antigravity, and MCP config"
     exit 0
 fi
 
@@ -290,6 +290,14 @@ python3 "$DOTFILES/llm/merge-json-config.py" \
 python3 "$DOTFILES/llm/merge-json-config.py" \
     "$DOTFILES/llm/gemini-config.json" \
     "$HOME/.gemini/config/config.json"
+
+# Claude Code reads a few preferences only from ~/.claude.json and ignores them
+# in settings.json, so they can't go in llm/settings.json.symclaude:
+# https://code.claude.com/docs/en/settings-reference.md#global-config-settings
+# Merge them instead of symlinking the file: it also holds account details and
+# constantly rewritten state.
+python3 "$DOTFILES/llm/merge-json-config.py" \
+    "$DOTFILES/llm/claude-global-config.json" "$HOME/.claude.json"
 
 # MCP servers shared by all agents (llm/mcp-servers.json). Claude Code (user
 # scope, in ~/.claude.json) and Antigravity read the same shape;
