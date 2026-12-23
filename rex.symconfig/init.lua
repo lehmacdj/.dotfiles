@@ -18,7 +18,7 @@ local bind = rex.bind
 
 -- == Scrollback ==============================================================
 -- cmd+up and cmd+down jump between prompts by default. kitty's keys for that,
--- cmd+shift+p and cmd+shift+n, open the palette and make a session on a host. A
+-- cmd+shift+p and cmd+shift+n, open the palette and a new window. A
 -- jump bound to them ran their default instead: Rex seems to fall through to it
 -- when it can't jump, unless rex.unbind removes it.
 -- For plain scrollback, use Rex's own find (cmd+f) and copy mode (cmd+shift+c).
@@ -45,10 +45,21 @@ bind("cmd+shift+=", "font_step", { action = "client.font.increase" })
 bind("cmd+shift+-", "font_step", { action = "client.font.decrease" })
 bind("cmd+0", "client.font.reset")
 
--- == Sessions ================================================================
--- Asks which host to use. By default this is cmd+alt+n, and cmd+shift+n makes a
--- new window.
-bind("cmd+shift+n", "session.new.on_host")
+-- == Sessions and windows ====================================================
+-- Asks which host to use. By default cmd+n creates a local session without
+-- asking, and session.new.on_host is cmd+alt+n.
+bind("cmd+n", "session.new.on_host")
+-- Opens a new window and prompts for an existing session.
+rex.action({
+  name = "new_window_session",
+  title = "New Window With Session…",
+  category = "Window",
+  run = function()
+    rex.client.queue("client.window.new")
+    rex.client.queue("session.switch")
+  end,
+})
+bind("cmd+shift+n", "new_window_session")
 
 -- == Tabs ====================================================================
 -- cmd+1 to cmd+9 already go to tabs by default. Binding them would hide the
