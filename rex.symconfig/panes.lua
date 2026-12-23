@@ -124,6 +124,20 @@ rex.action({
 
 -- == Rearranging =============================================================
 
+-- The direction `pane.split` with `direction = "auto"` would split a pane in:
+-- side by side if it is wider than tall, in pixels rather than cells. That action
+-- only makes new panes, and session.move_block has no "auto", so this repeats the
+-- rule. Rex doesn't document it; it was inferred from splits Rex 1.0.1 made, which
+-- were side by side at a width/height of 1.7 and stacked at 0.85.
+local function auto_direction(block_id)
+  local size = rex.block.call(TERMINAL, "size", { block_id = block_id })
+  -- not a terminal, so its size is unknown: leave it to Rex's default
+  if not size then return nil end
+  local width = size.columns * size.cell_width_px
+  local height = size.rows * size.cell_height_px
+  return width > height and "horizontal" or "vertical"
+end
+
 -- Flips the split around the focused pane between side by side and stacked.
 -- Rex can't change a split's direction, so this moves the sibling's panes one
 -- at a time into a new split and rebuilds their layout there.
@@ -234,6 +248,7 @@ rex.action({
       check(rex.session.move_block({
         block_id = block_id,
         anchor_block_id = anchors[target],
+        direction = auto_direction(anchors[target]),
       }))
       -- the server's switch to the tab doesn't give it keyboard focus in the app
       -- (see new_home_tab below)
