@@ -49,14 +49,23 @@ bind("cmd+0", "client.font.reset")
 -- Asks which host to use. By default cmd+n creates a local session without
 -- asking, and session.new.on_host is cmd+alt+n.
 bind("cmd+n", "session.new.on_host")
--- Opens a new window and prompts for an existing session.
+-- Opens a new window and prompts for an existing session. Queueing
+-- session.switch directly attaches the picker to the old window before the new
+-- one is key, so run it from a detached CLI call once the new window is up.
 rex.action({
   name = "new_window_session",
   title = "New Window With Session…",
   category = "Window",
-  run = function()
+  run = function(ctx)
     rex.client.queue("client.window.new")
-    rex.client.queue("session.switch")
+    if ctx.client_id then
+      local ok, err = rex.exec.start({
+        "/bin/sh", "-c", 'exec "$(ps -o comm= -p $PPID)" "$@"', "sh",
+        "-C", ctx.client_id, "do",
+        "-e", 'rex.sleep(0.15); rex.client.queue("session.switch")',
+      }, { detach = true })
+      if ok == nil then error(err, 0) end
+    end
   end,
 })
 bind("cmd+shift+n", "new_window_session")
