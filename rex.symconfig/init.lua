@@ -81,10 +81,11 @@ bind("cmd+ctrl+e", "swap_pane")
 
 -- == Resizing ================================================================
 bind("cmd+.", "even_split")
--- Unlike kitty's, these move the divider the same way whichever side of it is
--- focused: ] right, [ left, = down, - up. So [ grows a pane on the right.
-bind("cmd+=", "move_divider", { axis = "vertical", cells = 4 })
-bind("cmd+-", "move_divider", { axis = "vertical", cells = -4 })
+-- Inconsistent on purpose: = and - read as "more" and "less", so they make the
+-- focused pane taller or shorter. [ and ] point left and right, so they move the
+-- divider that way whichever side of it is focused: [ grows a pane on the right.
+bind("cmd+=", "grow_pane", { axis = "vertical", cells = 4 })
+bind("cmd+-", "grow_pane", { axis = "vertical", cells = -4 })
 bind("cmd+]", "move_divider", { axis = "horizontal", cells = 4 })
 bind("cmd+[", "move_divider", { axis = "horizontal", cells = -4 })
 
