@@ -18,6 +18,10 @@ local settings = {
   { "client.setting.interface.inactive_panes.content_opacity", { value = 50 } },
   { "client.setting.interface.splits_focus.autobalance", { value = false } },
   { "client.setting.terminal.cursor.blink", { value = "off" } },
+  -- "Improve Text Contrast" lightens text colors that are close to the
+  -- background, so Solarized's red, magenta and blue look washed out next to
+  -- kitty. It skips symbols like ↑ and ▲, which then don't match nearby text.
+  { "client.setting.terminal.colors.contrast", { value = false } },
   -- macos_option_as_alt left
   { "client.setting.terminal.keyboard.option", { value = "left_sends_alt" } },
   -- kitty's copy_on_select goes to a private buffer. Rex only has the system
