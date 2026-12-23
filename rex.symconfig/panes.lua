@@ -62,6 +62,38 @@ end
 
 -- == Resizing ================================================================
 
+-- Moves the closest divider on the axis by a number of cells: right or down, or
+-- the other way if it's negative. With `grow`, makes the pane larger instead.
+local function resize(ctx, axis, cells, grow)
+  local block_id = M.focused(ctx)
+  local at = locate(block_id)
+  for i = #at.path, 1, -1 do
+    local step = at.path[i]
+    if step.split.direction == axis then
+      local size = check(rex.block.call(TERMINAL, "size", { block_id = block_id }))
+      local horizontal = axis == "horizontal"
+      local pane_cells = horizontal and size.cols or size.rows
+      local dimension = horizontal and 3 or 4
+      -- cells across the whole split, from this pane's share of it
+      local total = pane_cells * step.node.rect[dimension] / at.node.rect[dimension]
+      local delta = cells / math.max(total, 1)
+      if grow and step.side == "after" then delta = -delta end
+      set_ratio(step.split, step.split.ratio + delta)
+      return
+    end
+  end
+end
+
+rex.action({
+  name = "move_divider",
+  title = "Move Divider",
+  category = "Pane",
+  description = "Moves the pane's divider right or down by a number of cells, or left or up if it's negative.",
+  args = { axis = "string", cells = "integer" },
+  repeats = true,
+  run = function(ctx, args) resize(ctx, args.axis, args.cells, false) end,
+})
+
 rex.action({
   name = "grow_pane",
   title = "Grow or Shrink Pane",
@@ -69,25 +101,7 @@ rex.action({
   description = "Makes the pane larger by a number of cells, or smaller if it's negative.",
   args = { axis = "string", cells = "integer" },
   repeats = true,
-  run = function(ctx, args)
-    local block_id = M.focused(ctx)
-    local at = locate(block_id)
-    for i = #at.path, 1, -1 do
-      local step = at.path[i]
-      if step.split.direction == args.axis then
-        local size = check(rex.block.call(TERMINAL, "size", { block_id = block_id }))
-        local horizontal = args.axis == "horizontal"
-        local cells = horizontal and size.cols or size.rows
-        local dimension = horizontal and 3 or 4
-        -- cells across the whole split, from this pane's share of it
-        local total = cells * step.node.rect[dimension] / at.node.rect[dimension]
-        local delta = args.cells / math.max(total, 1)
-        if step.side == "after" then delta = -delta end
-        set_ratio(step.split, step.split.ratio + delta)
-        return
-      end
-    end
-  end,
+  run = function(ctx, args) resize(ctx, args.axis, args.cells, true) end,
 })
 
 rex.action({

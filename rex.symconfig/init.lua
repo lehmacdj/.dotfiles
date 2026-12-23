@@ -81,10 +81,12 @@ bind("cmd+ctrl+e", "swap_pane")
 
 -- == Resizing ================================================================
 bind("cmd+.", "even_split")
-bind("cmd+=", "grow_pane", { axis = "vertical", cells = 4 })
-bind("cmd+-", "grow_pane", { axis = "vertical", cells = -4 })
-bind("cmd+]", "grow_pane", { axis = "horizontal", cells = 4 })
-bind("cmd+[", "grow_pane", { axis = "horizontal", cells = -4 })
+-- Unlike kitty's, these move the divider the same way whichever side of it is
+-- focused: ] right, [ left, = down, - up. So [ grows a pane on the right.
+bind("cmd+=", "move_divider", { axis = "vertical", cells = 4 })
+bind("cmd+-", "move_divider", { axis = "vertical", cells = -4 })
+bind("cmd+]", "move_divider", { axis = "horizontal", cells = 4 })
+bind("cmd+[", "move_divider", { axis = "horizontal", cells = -4 })
 
 -- Same keys as kitty's interactive resize: wider, narrower, taller, shorter,
 -- reset. Escape or q leaves.
