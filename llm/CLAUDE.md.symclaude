@@ -65,7 +65,7 @@ Timing and benchmarking:
 
 ## Secrets
 - 1Password (vault `Personal`) holds the secrets that can cost money: paid API keys and cloud credentials. Other secrets (free-tier keys, bot tokens) may stay in gitignored plaintext `.env` files
-- A project that needs 1Password secrets uses a `.env.tpl` of `op://Personal/<item>/<field>` references. Code and run scripts resolve them with the 1Password CLI themselves (e.g. `op read`, `op run`) so I don't have to wrap commands in `op run`
+- A project that needs 1Password secrets uses a `.env.tpl` of `op://Personal/<item>/<field>` references. Code and run scripts resolve them with the 1Password CLI themselves (e.g. `op read`, `op run`) so I don't have to wrap commands in `op run`. Keep `.env.tpl` gitignored; commit it only if its secrets are shared with other people
 
 ## Shell Scripting
 - Use `set -euo pipefail` in scripts
