@@ -16,8 +16,11 @@ function M.focused(ctx)
 end
 
 -- The directory of the pane's foreground program, or nil.
-function M.cwd(block_id)
-  local reply = rex.block.call(TERMINAL, "process", { block_id = block_id })
+function M.cwd(block_id, session_id)
+  local reply = rex.block.call(TERMINAL, "process", {
+    session_id = session_id,
+    block_id = block_id,
+  })
   return reply and reply.foreground and reply.foreground.cwd
 end
 
@@ -28,8 +31,8 @@ end
 
 -- Finds a pane in the current layouts. Returns its layer, its node, and the
 -- splits above it, outermost first. Each is { split, node, side }.
-local function locate(block_id)
-  local view = check(rex.session.view({}))
+local function locate(block_id, session_id)
+  local view = check(rex.session.view({ session_id = session_id }))
   local function search(node, path)
     if node.block_id == block_id then return node, path end
     if not node.split then return nil end
@@ -143,8 +146,11 @@ rex.action({
 -- only makes new panes, and session.move_block has no "auto", so this repeats the
 -- rule. Rex doesn't document it; it was inferred from splits Rex 1.0.1 made, which
 -- were side by side at a width/height of 1.7 and stacked at 0.85.
-local function auto_direction(block_id)
-  local size = rex.block.call(TERMINAL, "size", { block_id = block_id })
+local function auto_direction(block_id, session_id)
+  local size = rex.block.call(TERMINAL, "size", {
+    session_id = session_id,
+    block_id = block_id,
+  })
   -- not a terminal, so its size is unknown: leave it to Rex's default
   if not size then return nil end
   local width = size.columns * size.cell_width_px
@@ -219,57 +225,313 @@ rex.action({
   end,
 })
 
--- Rex's own pane.move_to_tab only lists the existing tabs, and can't be extended.
--- Moving to a new tab is a separate action, pane.move_to_new_tab. This offers
--- both in one list, at the cost of rebuilding Rex's list of tabs here.
+-- The app has to do the switching: with `focus = true` the server makes the tab
+-- active, but the app doesn't give it keyboard focus. The app silently ignores
+-- session.select for a tab or session it hasn't loaded yet, and nothing reports
+-- when it has, so a script asks until the target is ready. It runs outside the
+-- action, because the app may not be able to switch while it waits for the
+-- action to return.
+local select_target = [=[
+local target = { session_id = rex.args.session }
+if rex.args.window ~= "" then target.window_id = rex.args.window end
+local srv = rex.args.server ~= "" and rex.server(rex.args.server) or rex
+if rex.args.server ~= "" then
+  pcall(srv.call, "session.attach", { session_id = target.session_id })
+end
+if rex.args.wait == "session" then
+  for _ = 1, 200 do
+    local list = srv.call("session.list_clients", {
+      session_id = target.session_id,
+    })
+    if not list then return end
+    for _, c in ipairs(list.clients or {}) do
+      local matched = rex.args.server == "" and c.client_id == rex.args.client
+        or (rex.args.server ~= "" and c.info and c.info.kind == "app")
+      if matched then
+        rex.sleep(0.05)
+        rex.client.queue("session.select", target)
+        return
+      end
+    end
+    rex.sleep(0.02)
+  end
+  rex.client.queue("session.select", target)
+  return
+end
+for _ = 1, 500 do
+  rex.client.queue("session.select", target)
+  local view = srv.session.view({ session_id = target.session_id })
+  if not view or view.active_window_id == target.window_id then return end
+  rex.sleep(0.01)
+end
+error("Rex didn't switch to the new tab", 0)
+]=]
+
+local function select_in_app(ctx, session_id, window_id, wait_mode)
+  if not ctx.client_id then return end
+  local argv = {
+    -- the server that runs this is the rex binary, which may not be on PATH
+    "/bin/sh", "-c", 'exec "$(ps -o comm= -p $PPID)" "$@"', "sh",
+    "-C", ctx.client_id, "do",
+  }
+  if not ctx.server then
+    argv[#argv + 1] = "-s"
+    argv[#argv + 1] = session_id
+  end
+  argv[#argv + 1] = "-e"
+  argv[#argv + 1] = select_target
+  argv[#argv + 1] = "session=" .. session_id
+  argv[#argv + 1] = "window=" .. (window_id or "")
+  argv[#argv + 1] = "server=" .. (ctx.server or "")
+  argv[#argv + 1] = "client=" .. ctx.client_id
+  argv[#argv + 1] = "wait=" .. (wait_mode or "window")
+  check(rex.exec.start(argv, { detach = true }))
+end
+
+-- Prefers the window's focused block if it is tiled, so a floating overlay
+-- (like the scrollback pager) doesn't get split when moving a pane into a tab.
+local function tiled_anchor(window)
+  local tiled = window.layers and window.layers[1]
+  if not tiled or not tiled.layout then return window.focused_block_id end
+  for _, block in ipairs(tiled.blocks or {}) do
+    if block.block_id == window.focused_block_id then
+      return window.focused_block_id
+    end
+  end
+  return first_leaf(tiled.layout)
+end
+
+local function window_title(window, anchor, session_id, index)
+  local title = window.label
+  -- tabs without a name of their own are labelled like "Window d7d1d090"
+  if not title or title == "" or title:match("^Window %x+$") then
+    local reply = rex.block.call(TERMINAL, "title", {
+      session_id = session_id,
+      block_id = anchor,
+    })
+    if reply and reply.title ~= "" then title = reply.title end
+  end
+  return title and title ~= "" and title or ("Tab " .. index)
+end
+
+-- Creates a throwaway window so a pane can be split into it and isolated for
+-- transfer. Prefers viewer.file (no child process), falling back to a minimal
+-- shell block on servers without the viewer creator.
+local function placeholder_window(session_id)
+  local tmp = rex.session.new_window({
+    session_id = session_id,
+    focus = false,
+    layout = rex.layout.block({ flavor = "com.superlogical.viewer.file" }),
+  })
+  if tmp then return tmp end
+  return check(rex.session.new_window({
+    session_id = session_id,
+    focus = false,
+    layout = rex.layout.block({
+      flavor = "com.superlogical.terminal.shell",
+      options = { command = { "sleep", "60" }, shell = "none" },
+    }),
+  }))
+end
+
+-- Returns a window in `session_id` containing only `block_id`, isolating it
+-- from a split or multi-layer tab via a throwaway window when needed.
+local function isolate_pane(session_id, block_id)
+  local at = locate(block_id, session_id)
+  if #at.path == 0 and #at.window.layers == 1 then
+    return at.window.window_id
+  end
+  local tmp = placeholder_window(session_id)
+  local placeholder = tmp.block_ids[1]
+  local moved, err = rex.session.move_block({
+    session_id = session_id,
+    block_id = block_id,
+    anchor_block_id = placeholder,
+  })
+  rex.call("block.close", { session_id = session_id, block_id = placeholder })
+  if moved == nil then error(err, 0) end
+  return tmp.window_id
+end
+
+local function find_window(view, window_id)
+  for _, window in ipairs(view.windows or {}) do
+    if window.window_id == window_id then return window end
+  end
+end
+
+-- Rex's own pane.move_to_tab only lists tabs in the current session, and moving
+-- to a new tab or another session are separate actions. This offers all of them
+-- (across every session on the same server) in one searchable list.
 rex.action({
   name = "move_pane_to_tab",
-  title = "Move Pane to New or Existing Tab…",
+  title = "Move Pane to Tab or Session…",
   category = "Pane",
   run = function(ctx)
     local block_id = M.focused(ctx)
     local at = locate(block_id)
-    local items, anchors = {}, {}
+    local current_view = check(rex.session.view({}))
+    local session_id = ctx.session_id or current_view.session_id
+    local alone_in_tab = #at.path == 0 and #at.window.layers == 1
+    local alone_in_session = alone_in_tab and #(current_view.windows or {}) == 1
+    local items, targets = {}, {}
+
     -- a pane that is alone in its tab already has a tab of its own
-    if #at.path > 0 or #at.window.layers > 1 then
-      items[1] = { id = "new", title = "New Tab", icon = "plus" }
+    if not alone_in_tab then
+      items[#items + 1] = { id = "new_tab", title = "New Tab", icon = "plus" }
     end
-    for i, window in ipairs(check(rex.session.view({})).windows or {}) do
-      local anchor = window.focused_block_id
+    for i, window in ipairs(current_view.windows or {}) do
+      local anchor = tiled_anchor(window)
       if anchor and window.window_id ~= at.window.window_id then
-        local title = window.label
-        -- tabs without a name of their own are labelled like "Window d7d1d090"
-        if not title or title == "" or title:match("^Window %x+$") then
-          local reply = rex.block.call(TERMINAL, "title", { block_id = anchor })
-          if reply and reply.title ~= "" then title = reply.title end
-        end
-        anchors[window.window_id] = anchor
+        local id = "tab:" .. window.window_id
+        targets[id] = {
+          kind = "tab",
+          session_id = session_id,
+          window_id = window.window_id,
+        }
         items[#items + 1] = {
-          id = window.window_id,
-          title = title,
+          id = id,
+          title = window_title(window, anchor, nil, i),
           subtitle = M.cwd(anchor),
           detail = "Tab " .. i,
           icon = "terminal",
         }
       end
     end
+
+    if not alone_in_session then
+      items[#items + 1] = {
+        id = "new_session",
+        title = "New Session",
+        icon = "plus",
+      }
+    end
+
+    local sessions = (rex.call("session.list") or {}).sessions or {}
+    for _, session in ipairs(sessions) do
+      if session.session_id ~= session_id then
+        local view = rex.session.view({ session_id = session.session_id })
+        if view then
+          local label = session.label and session.label ~= "" and session.label
+            or session.session_id
+          local new_id = "new_tab:" .. session.session_id
+          targets[new_id] = {
+            kind = "new_tab",
+            session_id = session.session_id,
+          }
+          items[#items + 1] = {
+            id = new_id,
+            title = "New Tab in " .. label,
+            icon = "plus",
+          }
+          for i, window in ipairs(view.windows or {}) do
+            local anchor = tiled_anchor(window)
+            if anchor then
+              local id = "tab:" .. window.window_id
+              local cwd = M.cwd(anchor, session.session_id)
+              targets[id] = {
+                kind = "tab",
+                session_id = session.session_id,
+                window_id = window.window_id,
+              }
+              items[#items + 1] = {
+                id = id,
+                title = window_title(window, anchor, session.session_id, i),
+                subtitle = cwd and (label .. " · " .. cwd) or label,
+                detail = "Tab " .. i,
+                icon = "terminal",
+              }
+            end
+          end
+        end
+      end
+    end
+
     if #items == 0 then return end
 
-    local target = rex.ui.pick({ title = "Move pane to", items = items })
-    if target == "new" then
+    local choice = rex.ui.pick({ title = "Move pane to", items = items })
+    if not choice then return end
+
+    if choice == "new_tab" then
       rex.client.queue("pane.move_to_new_tab")
-    elseif target then
+      return
+    end
+
+    if choice == "new_session" then
+      local src_window = isolate_pane(session_id, block_id)
+      local created = check(rex.call("session.create", {}))
+      local ok, err = rex.session.transfer_window({
+        session_id = session_id,
+        window_id = src_window,
+        to_session_id = created.session_id,
+        focus = true,
+      })
+      if ok == nil then
+        rex.call("session.destroy", { session_id = created.session_id })
+        error(err, 0)
+      end
+      select_in_app(ctx, created.session_id, nil, "session")
+      return
+    end
+
+    local dest = targets[choice]
+    local dest_view = check(rex.session.view({ session_id = dest.session_id }))
+    if dest.kind == "new_tab" then
+      local has_windows = #(dest_view.windows or {}) > 0
+      local src_window = isolate_pane(session_id, block_id)
+      check(rex.session.transfer_window({
+        session_id = session_id,
+        window_id = src_window,
+        to_session_id = dest.session_id,
+        focus = not has_windows or ctx.client_id == nil,
+      }))
+      if has_windows then
+        select_in_app(ctx, dest.session_id, src_window, "window")
+      elseif ctx.client_id then
+        rex.client.queue("session.select", { session_id = dest.session_id })
+      end
+      return
+    end
+
+    local dest_window = find_window(dest_view, dest.window_id)
+    local anchor = dest_window and tiled_anchor(dest_window)
+    if not anchor then error("Target tab no longer exists", 0) end
+
+    if dest.session_id == session_id then
       check(rex.session.move_block({
         block_id = block_id,
-        anchor_block_id = anchors[target],
-        direction = auto_direction(anchors[target]),
+        anchor_block_id = anchor,
+        direction = auto_direction(anchor),
       }))
-      -- the server's switch to the tab doesn't give it keyboard focus in the app
-      -- (see new_home_tab below)
-      rex.client.queue("session.select", {
-        session_id = ctx.session_id,
-        window_id = target,
-      })
+      if ctx.client_id then
+        rex.client.queue("session.select", {
+          session_id = session_id,
+          window_id = dest.window_id,
+        })
+      end
+    else
+      local src_window = isolate_pane(session_id, block_id)
+      check(rex.session.transfer_window({
+        session_id = session_id,
+        window_id = src_window,
+        to_session_id = dest.session_id,
+        focus = false,
+      }))
+      check(rex.session.move_block({
+        session_id = dest.session_id,
+        block_id = block_id,
+        anchor_block_id = anchor,
+        direction = auto_direction(anchor, dest.session_id),
+      }))
+      check(rex.session.focus_block({
+        session_id = dest.session_id,
+        block_id = block_id,
+      }))
+      if ctx.client_id then
+        rex.client.queue("session.select", {
+          session_id = dest.session_id,
+          window_id = dest.window_id,
+        })
+      end
     end
   end,
 })
@@ -279,22 +541,6 @@ rex.action({
 -- Like kitty, tabs start in the home directory and only splits keep the current
 -- one. Rex's own client.tab.new starts in the focused pane's directory, and
 -- Rex 1.0.1 has no setting for that (default_folder only covers new sessions).
---
--- The app has to do the switching: with `focus = true` the server makes the tab
--- active, but the app doesn't give it keyboard focus. The app silently ignores
--- session.select for a tab it hasn't loaded yet, and nothing reports when it has,
--- so a script asks until the tab is active. It runs outside the action, because
--- the app may not be able to switch while it waits for the action to return.
-local select_window = [=[
-local target = { session_id = rex.args.session, window_id = rex.args.window }
-for i = 1, 500 do
-  rex.client.queue("session.select", target)
-  local view = rex.session.view({ session_id = target.session_id })
-  if not view or view.active_window_id == target.window_id then return end
-end
-error("Rex didn't switch to the new tab", 0)
-]=]
-
 rex.action({
   name = "new_home_tab",
   title = "New Tab in Home Directory",
@@ -309,14 +555,7 @@ rex.action({
         options = { cwd = os.getenv("HOME") },
       }),
     }))
-    if ctx.client_id then
-      check(rex.exec.start({
-        -- the server that runs this is the rex binary, which may not be on PATH
-        "/bin/sh", "-c", 'exec "$(ps -o comm= -p $PPID)" "$@"', "sh",
-        "-C", ctx.client_id, "do", "-s", ctx.session_id, "-e", select_window,
-        "session=" .. ctx.session_id, "window=" .. window.window_id,
-      }, { detach = true }))
-    end
+    select_in_app(ctx, ctx.session_id, window.window_id, "window")
   end,
 })
 
