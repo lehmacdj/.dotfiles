@@ -72,7 +72,7 @@ local function resize(ctx, axis, cells, grow)
     if step.split.direction == axis then
       local size = check(rex.block.call(TERMINAL, "size", { block_id = block_id }))
       local horizontal = axis == "horizontal"
-      local pane_cells = horizontal and size.cols or size.rows
+      local pane_cells = horizontal and size.columns or size.rows
       local dimension = horizontal and 3 or 4
       -- cells across the whole split, from this pane's share of it
       local total = pane_cells * step.node.rect[dimension] / at.node.rect[dimension]
