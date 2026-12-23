@@ -20,6 +20,7 @@ _zsh_plugins="$DOTFILES/zsh/plugins"
 _zsh_plugins_missing=0
 if [[ -f "$_zsh_plugins/zsh-history-substring-search/zsh-history-substring-search.zsh" ]]; then
   source "$_zsh_plugins/zsh-history-substring-search/zsh-history-substring-search.zsh"
+  source "$DOTFILES/zsh/history-substring-search.zsh"
 else
   _zsh_plugins_missing=1
 fi
