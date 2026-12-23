@@ -271,7 +271,15 @@ fi
 # llm/skills. This also adds Rex's hooks to the Claude Code and Codex configs
 # linked above, which are committed.
 if command -v rex >/dev/null 2>&1; then
-    rex skill setup
+    if [ "$verbose" -ge 1 ]; then
+        rex skill setup
+    else
+        # Rex has no quiet option and prints a paragraph per step, so drop the
+        # ones that did nothing. Anything unrecognized is kept, so conflicts
+        # and requests to approve a hook still show.
+        rex skill setup | awk 'BEGIN { RS = ""; ORS = "\n\n" }
+            !/^[^\n]*\n  (skill +unchanged|hook +(unchanged|skipped)) [^\n]*$/'
+    fi
 else
     log 0 "rex is not on PATH; skipping its agent skill"
 fi
