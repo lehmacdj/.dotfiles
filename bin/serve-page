@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Serves local HTML pages to this machine and to the tailnet.
+
+One launch agent serves every registered page, whichever project it is from.
+Pages are symlinks in ~/.local/share/serve-page, read again at each request, so
+an edited file needs no restart.
+"""
+
+import argparse
+import html
+import http.client
+import json
+import mimetypes
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlsplit
+
+PORT = 8765
+LABEL = "io.github.lehmacdj.serve-page"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+PAGES = DATA / "serve-page"
+PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+LOG = Path.home() / "Library/Logs/serve-page.log"
+NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def pages():
+    if not PAGES.is_dir():
+        return []
+    return sorted(p for p in PAGES.iterdir() if NAME.fullmatch(p.name))
+
+
+def find(path):
+    """The file or directory at a URL path, or None if it isn't served."""
+    parts = [p for p in unquote(path).split("/") if p]
+    if not parts or not NAME.fullmatch(parts[0]):
+        return None
+    if any(p.startswith(".") or "\0" in p for p in parts):
+        return None
+    try:
+        root = (PAGES / parts[0]).resolve(strict=True)
+        target = root.joinpath(*parts[1:]).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    # A link inside a served directory must not lead out of it.
+    return target if target == root or root in target.parents else None
+
+
+def listing(title, names):
+    items = "".join(
+        f'<li><a href="{quote(n)}">{html.escape(n)}</a></li>' for n in names
+    )
+    return (
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width">'
+        f"<title>{html.escape(title)}</title>"
+        "<style>:root{color-scheme:light dark}body{font:18px/1.8 system-ui;"
+        "max-width:40rem;margin:2rem auto;padding:0 1rem}</style>"
+        f"<h1>{html.escape(title)}</h1>"
+        + (f"<ul>{items}</ul>" if names else "<p>Nothing is here.</p>")
+    ).encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # Refusing other host names keeps a website that points its own name
+        # at this machine from reading the pages through a browser here.
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+        # Only the tailnet's short names have no dot.
+        if "." in host and host != "127.0.0.1" and not host.endswith(".ts.net"):
+            return self.send_error(403, "Unknown host name")
+        path = urlsplit(self.path).path
+        if path == "/":
+            return self.send(listing("Pages", [p.name for p in pages()]))
+        target = find(path)
+        if target is None:
+            return self.send_error(404)
+        if target.is_dir():
+            if not path.endswith("/"):
+                self.send_response(301)
+                self.send_header("Location", quote(unquote(path)) + "/")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            index = find(path + "index.html")
+            if index is None or not index.is_file():
+                names = sorted(
+                    p.name + ("/" if p.is_dir() else "")
+                    for p in target.iterdir()
+                    if not p.name.startswith(".")
+                )
+                return self.send(listing(unquote(path).strip("/"), names))
+            target = index
+        if not target.is_file():
+            return self.send_error(404)
+        kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if kind.startswith("text/"):
+            kind += "; charset=utf-8"
+        try:
+            with open(target, "rb") as f:
+                self.headers_for(kind, os.fstat(f.fileno()).st_size)
+                if self.command != "HEAD":
+                    shutil.copyfileobj(f, self.wfile)
+        except PermissionError:
+            self.send_error(403, "macOS or the file's mode refuses to read it")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    do_HEAD = do_GET
+
+    def send(self, body):
+        self.headers_for("text/html; charset=utf-8", len(body))
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def headers_for(self, kind, size):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def answers():
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+        c.request("GET", "/")
+        return c.getresponse().status == 200
+    except OSError:
+        return False
+
+
+def tailnet_name():
+    try:
+        out = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+        return json.loads(out)["Self"]["DNSName"].rstrip(".") or None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
+
+
+def show_urls(names):
+    host = tailnet_name()
+    for name in names:
+        # Not http://127.0.0.1: pages keep drafts for each address.
+        print(f"http://{host or 'localhost'}:{PORT}/{name}")
+    if not host:
+        print("Tailscale doesn't answer, so this is the local address",
+              file=sys.stderr)
+    if not answers():
+        sys.exit("the server doesn't answer: run `serve-page install`, "
+                 f"or see {LOG}")
+
+
+def add(args):
+    if not NAME.fullmatch(args.name):
+        sys.exit("a name has only a-z, 0-9 and -")
+    target = Path(args.path).resolve()
+    if not target.exists():
+        sys.exit(f"{target} doesn't exist")
+    if target in (Path.home(), *Path.home().parents):
+        sys.exit(f"{target} is too much to serve: name a directory for pages")
+    link = PAGES / args.name
+    PAGES.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        old = Path(os.readlink(link))
+        if old != target and not args.replace:
+            sys.exit(f"{args.name} already serves {old} (--replace changes it)")
+        link.unlink()
+    link.symlink_to(target)
+    show_urls([args.name])
+
+
+def remove(args):
+    link = PAGES / args.name
+    if not NAME.fullmatch(args.name) or not link.is_symlink():
+        sys.exit(f"no page is called {args.name}")
+    link.unlink()
+
+
+def show_list(_):
+    for p in pages():
+        gone = "" if p.exists() else "  (missing)"
+        print(f"{p.name}  {os.readlink(p)}{gone}")
+
+
+def launchctl(*args, check=True):
+    return subprocess.run(["launchctl", *args], check=check,
+                          capture_output=not check)
+
+
+def install(_):
+    domain = f"gui/{os.getuid()}"
+    # The name on PATH, not the versioned one, so that it survives an upgrade.
+    python = shutil.which("python3")
+    PAGES.mkdir(parents=True, exist_ok=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    launchctl("bootout", f"{domain}/{LABEL}", check=False)
+    for _ in range(50):
+        if launchctl("print", f"{domain}/{LABEL}", check=False).returncode:
+            break
+        time.sleep(0.1)
+    if answers():
+        sys.exit(f"another program already uses port {PORT}")
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": [python, str(Path(__file__).resolve()), "run"],
+        "EnvironmentVariables": {"XDG_DATA_HOME": str(DATA)},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "StandardOutPath": str(LOG),
+        "StandardErrorPath": str(LOG),
+    }))
+    launchctl("bootstrap", domain, str(PLIST))
+    # Tailscale keeps this setting across restarts. Only the tailnet sees it.
+    subprocess.run(["tailscale", "serve", "--bg", f"--http={PORT}",
+                    f"http://127.0.0.1:{PORT}"], check=True, timeout=30)
+    for _ in range(50):
+        if answers():
+            break
+        time.sleep(0.1)
+    show_urls([""])
+
+
+def uninstall(_):
+    launchctl("bootout", f"gui/{os.getuid()}/{LABEL}", check=False)
+    PLIST.unlink(missing_ok=True)
+    subprocess.run(["tailscale", "serve", f"--http={PORT}", "off"], check=True)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # HTTPServer looks up the address's name here, which can take a while.
+        socketserver.TCPServer.server_bind(self)
+
+
+def run(_):
+    Server(("127.0.0.1", PORT), Handler).serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="serve-page", description=__doc__)
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    def command(name, does, text):
+        c = commands.add_parser(name, help=text, description=text)
+        c.set_defaults(does=does)
+        return c
+
+    c = command("add", add, "serve a file or directory, and print its URL")
+    c.add_argument("name", help="its path in the URL, starting with the project")
+    c.add_argument("path")
+    c.add_argument("--replace", action="store_true",
+                   help="also if the name serves something else")
+    c = command("rm", remove, "stop serving a page; its file stays")
+    c.add_argument("name")
+    command("list", show_list, "list the pages and their files")
+    c = command("url", lambda a: show_urls([a.name]), "print a page's URL")
+    c.add_argument("name", nargs="?", default="")
+    command("install", install, "install or restart the launch agent")
+    command("uninstall", uninstall, "remove the launch agent")
+    command("run", run, "run the server (the launch agent does this)")
+    args = parser.parse_args()
+    args.does(args)
+
+
+if __name__ == "__main__":
+    main()
