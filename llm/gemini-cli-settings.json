@@ -1,0 +1,9 @@
+{
+  "general": {
+    "sessionRetention": {
+      "enabled": false,
+      "maxAge": "9999d",
+      "warningAcknowledged": true
+    }
+  }
+}

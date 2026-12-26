@@ -1,6 +1,7 @@
 {
   "allowNonWorkspaceAccess": true,
   "editorMode": "vim",
+  "historySize": -1,
   "model": "Gemini 4 Neon (High)",
   "permissions": {
     "allow": [

@@ -298,6 +298,9 @@ python3 "$DOTFILES/llm/merge-json-config.py" \
 python3 "$DOTFILES/llm/merge-json-config.py" \
     "$DOTFILES/llm/gemini-config.json" \
     "$HOME/.gemini/config/config.json"
+python3 "$DOTFILES/llm/merge-json-config.py" \
+    "$DOTFILES/llm/gemini-cli-settings.json" \
+    "$HOME/.gemini/settings.json"
 
 # Claude Code reads a few preferences only from ~/.claude.json and ignores them
 # in settings.json, so they can't go in llm/settings.json.symclaude:

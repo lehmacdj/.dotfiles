@@ -7,6 +7,9 @@ approvals_reviewer = "auto_review"
 memories = true
 tui_extensions_statusline = true
 
+[history]
+persistence = "save-all"
+
 [memories]
 generate_memories = true
 use_memories = true
