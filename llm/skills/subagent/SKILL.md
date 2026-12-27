@@ -27,9 +27,9 @@ Both `providers --json` and `show --json` include a ground-truth `capabilities` 
 ## Spawn a subagent
 
 ```bash
-subagent spawn <provider|model> "Your task prompt"              # Async (default): returns handle immediately
-subagent spawn -w <provider|model> "Your task prompt"           # Block until turn completes or pauses
-subagent spawn -w --timeout 180 <provider|model> "Your prompt"  # Block up to 180s; exits 124 without killing worker
+subagent spawn <provider|model> --effort <level> "Your task prompt"              # Async (default): returns handle immediately
+subagent spawn -w <provider|model> --effort <level> "Your task prompt"           # Block until turn completes or pauses
+subagent spawn -w --timeout 180 <provider|model> --effort <level> "Your prompt"  # Block up to 180s; exits 124 without killing worker
 ```
 
 Every `spawn` prints a header line on `stdout` containing the session handle and active model (plus the response when `-w`/`--wait` finishes):
@@ -42,7 +42,7 @@ Useful options on `spawn`:
 
 - `--name <alias>`: Attach a unique human-readable alias (for example `--name reviewer`) so follow-ups can address it by name or ID.
 - `--cwd <dir>`: Run in a specific directory instead of the current working directory.
-- `--model <model>` / `--effort <level>`: Override the provider's default model or reasoning effort (short names like `--model neon` resolve against the provider's ACP model list).
+- `--model <model>` / `--effort <level>`: Set the model or reasoning effort; without it, the provider's default applies (short names like `--model neon` resolve against the provider's ACP model list).
 - `-w, --wait`: Wait for the turn to finish or pause on a permission request.
 - `--timeout <seconds>`: Valid only with `--wait`; returns exit code `124` without stopping the worker if the turn is still running.
 - `-f, --prompt-file <path>`: Read a long or multiline prompt from a file (or pass `-f -` / omit the positional prompt to read from stdin). Prefer `--prompt-file` over shell redirections or `$(...)` substitutions so command-prefix permission rules stay matched.
@@ -55,8 +55,8 @@ If the provider reaches its output token limit, waiting prints the partial respo
 Kick off multiple subagents in parallel, inspect structured JSONL events or live activity while they run, steer or cancel them mid-turn, and wait for results:
 
 ```bash
-subagent spawn neon --name design "Review the API design"
-subagent spawn sol --name tests "Find missing edge-case tests"
+subagent spawn neon --effort <level> --name design "Review the API design"
+subagent spawn sol --effort <level> --name tests "Find missing edge-case tests"
 subagent events design                       # Print saved structured JSONL events for the session
 subagent events design --follow              # Stream live JSONL events until turn finishes or pauses
 subagent events design --since 12            # Incremental cursor polling for events with seq > 12
