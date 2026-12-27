@@ -23,7 +23,8 @@ fix = '(mutable() & ::@) ~ ::(visible_heads() ~ @)'
 rebase-all = [
   "rebase",
   "--skip-emptied",
-  "-s", "roots(trunk()..) & mutable() & ~saved()",
+  # skip every stack that leads to a saved commit, not only saved roots
+  "-s", "roots(trunk()..) & mutable() & ~(::saved())",
   "-d", "trunk()"
 ]
 pull = ["util", "exec", "--", "bash", "-c", "jj git fetch && jj rebase-all && jj simplify-parents"]
