@@ -90,6 +90,13 @@ while [ "$i" -lt "${#args[@]}" ]; do
   i=$((i + 1))
 done
 
+# check before the scan, which can take minutes
+if [ -z "$(jj git remote list)" ]; then
+  echo "jj-push: this repo has no git remote, so there is nowhere to push." >&2
+  echo "Add one with: jj git remote add origin <url>" >&2
+  exit 1
+fi
+
 jj-gitleaks "$scan_revs"
 # jj rejects --revisions together with those flags
 [ -z "$use_default_revs" ] || set -- --revisions "$default_revs" "$@"
