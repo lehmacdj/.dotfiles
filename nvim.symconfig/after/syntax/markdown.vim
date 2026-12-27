@@ -28,3 +28,8 @@ syn region markdownCode matchgroup=markdownCodeDelimiter start="\(^\s*\)\@<!`\@<
 syn region markdownCode matchgroup=markdownCodeDelimiter start="\(^\s*\)\@<!`\@<!````\(`\)\@!" end="`\@<!````\(`\)\@!" keepend contains=markdownLineStart
 " quintuple backtick (for wrapping content with 4 backticks)
 syn region markdownCode matchgroup=markdownCodeDelimiter start="\(^\s*\)\@<!`\@<!`````\(`\)\@!" end="`\@<!`````\(`\)\@!" keepend contains=markdownLineStart
+
+" fenced languages leak their sync settings into the whole buffer: sql's
+" `syn sync ccomment` treats a glob like `foo/*` as an unclosed comment
+syntax sync clear
+syntax sync fromstart
