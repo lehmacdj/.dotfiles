@@ -85,6 +85,46 @@ test('warns once, shortly before the threshold', async ($, on) => {
   await respond($, world, 340_000)
   expect(world.reminders.length).toBe(1)
   expect(world.reminders[0]).toContain(TOOL)
+  expect(world.reminders[0]).toContain('last 45k tokens')
+})
+
+test('refuses to extend before the warning', async ($, on) => {
+  const world = engine(on)
+  await start($)
+  await respond($, world, 120_000)
+  expect((await extend($, 100_000)).deny).toContain("isn't close")
+  await respond($, world, 370_000)
+  await compact($)
+  expect(world.compactions).toBe(1)
+})
+
+test('asks now and then whether the extension can end', async ($, on) => {
+  const world = engine(on)
+  await start($)
+  await respond($, world, 330_000)
+  await extend($, 200_000)
+  await respond($, world, 380_000)
+  expect(world.reminders.length).toBe(1)
+  await respond($, world, 388_000)
+  await respond($, world, 400_000)
+  expect(world.reminders.length).toBe(2)
+  expect(world.reminders[1]).toContain('additional_tokens 0')
+  await respond($, world, 409_000)
+  expect(world.reminders.length).toBe(3)
+})
+
+test('the agent can end an extension', async ($, on) => {
+  const world = engine(on)
+  await start($)
+  await respond($, world, 330_000)
+  expect((await extend($, 0)).result).toContain('Nothing was extended')
+  await extend($, 200_000)
+  await respond($, world, 390_000)
+  expect((await extend($, 0)).result).toContain('has ended')
+  await respond($, world, 391_000)
+  expect(world.reminders.length).toBe(2)
+  await compact($)
+  expect(world.compactions).toBe(1)
 })
 
 test('compacts as usual when nothing was asked for', async ($, on) => {
@@ -109,7 +149,8 @@ test('skips compaction up to the granted limit, then lets it run', async ($, on)
   expect(world.compactions).toBe(0)
 
   await respond($, world, 430_000)
-  expect(world.reminders.length).toBe(2)
+  expect(world.reminders.length).toBe(3)
+  expect(world.reminders[2]).toContain('only the last few messages are kept')
   await respond($, world, 468_000)
   await compact($)
   expect(world.compactions).toBe(1)
@@ -118,6 +159,7 @@ test('skips compaction up to the granted limit, then lets it run', async ($, on)
 test('an extension ends with the compaction', async ($, on) => {
   const world = engine(on)
   await start($)
+  await respond($, world, 330_000)
   await extend($, 100_000)
   await respond($, world, 370_000)
   await compact($, 'manual')
@@ -129,6 +171,7 @@ test('an extension ends with the compaction', async ($, on) => {
 test('an extension ends with the conversation', async ($, on) => {
   const world = engine(on)
   await start($)
+  await respond($, world, 330_000)
   await extend($, 100_000)
   await $.session.end({ reason: 'clear' } as never)
   await respond($, world, 370_000)
@@ -139,6 +182,7 @@ test('an extension ends with the conversation', async ($, on) => {
 test('lets recovery from a too-long prompt compact', async ($, on) => {
   const world = engine(on)
   await start($)
+  await respond($, world, 330_000)
   await extend($, 100_000)
   await respond($, world, 370_000)
   expect((await compact($)).skip).toBeDefined()
@@ -150,6 +194,7 @@ test('lets recovery from a too-long prompt compact', async ($, on) => {
 test('lets an idle conversation compact', async ($, on) => {
   const world = engine(on)
   await start($)
+  await respond($, world, 330_000)
   await extend($, 100_000)
   await respond($, world, 370_000)
   world.status = 'idle'
@@ -160,10 +205,13 @@ test('lets an idle conversation compact', async ($, on) => {
 test('never goes past the ceiling', async ($, on) => {
   const world = engine(on)
   await start($)
-  for (const _ of [1, 2, 3]) await extend($, 200_000)
-  expect((await extend($, 200_000)).deny).toBeDefined()
+  for (const tokens of [330_000, 530_000, 730_000]) {
+    await respond($, world, tokens)
+    await extend($, 200_000)
+  }
   await respond($, world, 890_000)
-  expect(world.reminders[0]).toContain('cannot be put off any further')
+  expect(world.reminders.at(-1)).toContain('cannot be put off any further')
+  expect((await extend($, 200_000)).deny).toContain('cannot be raised')
   await respond($, world, 901_000)
   await compact($)
   expect(world.compactions).toBe(1)
@@ -179,6 +227,7 @@ test('stays quiet where the model has no room to spare', async ($, on) => {
 test('leaves subagents alone', async ($, on) => {
   const world = engine(on)
   await start($)
+  await respond($, world, 330_000)
   expect((await extend($, 100_000, 'agent')).deny).toBeDefined()
   await extend($, 100_000)
   await respond($, world, 370_000)

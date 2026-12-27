@@ -3,6 +3,8 @@ export type Extension = {
   grantedLimit: number | null
   /** Whether the agent was told that the current limit is close. */
   isWarned: boolean
+  /** Context size at which to ask if the extension can end; null: never. */
+  remindAt: number | null
   /** Context size when compaction was last skipped; null: not skipped yet. */
   skippedAt: number | null
 }

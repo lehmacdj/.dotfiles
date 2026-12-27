@@ -19,6 +19,18 @@ const TOOL = 'mcp__extend-context__extend_context'
 const WARNING_MARGIN = 40_000
 
 /**
+ * About how much of the end of the conversation a compaction keeps word for
+ * word: the engine summarizes ahead of time, this long before its threshold,
+ * and what comes after that summary stays as it is. Measured in transcripts of
+ * 2.1.357 and 2.1.358 with a threshold of 367k. It doesn't hold after an
+ * extension: there is no summary ready then, and only a few messages are kept.
+ */
+const KEPT_TAIL = 45_000
+
+/** How often an agent past the engine's threshold is asked if it is done. */
+const REMINDER_STEP = 20_000
+
+/**
  * The most one call can add. Every request resends the whole context, so room
  * is granted in steps that the agent has to justify again.
  */
@@ -30,7 +42,12 @@ const CEILING = 0.9
 /** With less room than this under the ceiling, extending isn't worth offering. */
 const MIN_ROOM = 20_000
 
-const NONE: Extension = { grantedLimit: null, isWarned: false, skippedAt: null }
+const NONE: Extension = {
+  grantedLimit: null,
+  isWarned: false,
+  remindAt: null,
+  skippedAt: null,
+}
 
 const extension = atom(
   { plugin: 'extend-context', key: 'extension' } as const,
@@ -47,6 +64,7 @@ const readLimits = async ($: EngineInterface) => {
 
   const { grantedLimit } = await read($, extension)
   return {
+    threshold,
     limit: Math.max(threshold, grantedLimit ?? 0),
     ceiling: Math.floor(context.window * CEILING),
   }
@@ -61,22 +79,25 @@ export const register: Register = on => {
         'Puts off automatic compaction of this conversation by raising the ' +
         'context size at which it runs. Use it only when compacting soon ' +
         'would lose detail that you are still using and that is costly to ' +
-        'recover. A larger context makes every later request cost more, so ' +
-        'ask for what the current piece of work needs, and let compaction ' +
-        'happen at a natural boundary between tasks.',
+        'recover. It is available once you are warned that compaction is ' +
+        'close. A larger context makes every later request cost more, so ' +
+        'ask for what the current piece of work needs, and call this again ' +
+        'with 0 as soon as that work is done.',
       inputSchema: {
         type: 'object',
         properties: {
           additional_tokens: {
             type: 'integer',
-            minimum: 1,
+            minimum: 0,
             maximum: MAX_STEP,
-            description: 'Tokens to add to the current limit.',
+            description:
+              'Tokens to add to the current limit; 0 ends the extension.',
           },
           reason: {
             type: 'string',
             description:
-              'One line, shown to the user: what compaction would lose now.',
+              'One line, shown to the user: what compaction would lose now, ' +
+              'or why the extension can end.',
           },
         },
         required: ['additional_tokens', 'reason'],
@@ -96,33 +117,51 @@ export const register: Register = on => {
     // A subagent has a context of its own, which the figures don't describe.
     if (e.agent_id !== undefined) return result
 
-    const { isWarned, grantedLimit } = await read($, extension)
-    if (isWarned) return result
+    const { isWarned, grantedLimit, remindAt } = await read($, extension)
+    if (isWarned && grantedLimit === null) return result
     const { tokens } = (await $.session.usage()).context
     if (tokens === undefined) return result
     const limits = await readLimits($)
-    if (limits === null || tokens < limits.limit - WARNING_MARGIN) return result
+    if (limits === null) return result
 
     const { limit, ceiling } = limits
+    const remind = (text: string) => ({
+      ...result,
+      additionalContext: [...(result.additionalContext ?? []), text],
+    })
+
+    if (isWarned || tokens < limit - WARNING_MARGIN) {
+      if (remindAt === null || tokens < remindAt) return result
+      await update($, extension, now => ({
+        ...now,
+        remindAt: tokens + REMINDER_STEP,
+      }))
+      return remind(
+        `The context holds about ${inThousands(tokens)} tokens, on an ` +
+          'extension. If the work you asked it for is done, end it now: call ' +
+          `${TOOL} with additional_tokens 0.`,
+      )
+    }
+
     const hasRoom = ceiling - limit >= MIN_ROOM
     // Nothing to offer, and nothing was promised: stay out of the way.
     if (!hasRoom && grantedLimit === null) return result
 
     await update($, extension, now => ({ ...now, isWarned: true }))
-    const advice = hasRoom
-      ? 'Usually that is fine and you need do nothing. If it would lose ' +
-        'detail that you are still using and that is costly to recover, call ' +
+    const kept = grantedLimit === null
+      ? `Roughly the last ${inThousands(KEPT_TAIL)} tokens before that, so ` +
+        'also what you read from now on, are kept word for word; what is ' +
+        'older is summarized. Usually that is fine and you need do nothing.'
+      : 'After an extension only the last few messages are kept word for ' +
+        'word, so write down anything else that must survive.'
+    const offer = hasRoom
+      ? 'If you still need older detail that is costly to recover, call ' +
         `${TOOL} to put it off (${inThousands(ceiling)} at most).`
-      : 'It cannot be put off any further, so write down anything that must ' +
-        'survive.'
-    return {
-      ...result,
-      additionalContext: [
-        ...(result.additionalContext ?? []),
-        `The context holds about ${inThousands(tokens)} tokens and will be ` +
-          `compacted automatically near ${inThousands(limit)}. ${advice}`,
-      ],
-    }
+      : 'It cannot be put off any further.'
+    return remind(
+      `The context holds about ${inThousands(tokens)} tokens and will be ` +
+        `compacted automatically near ${inThousands(limit)}. ${kept} ${offer}`,
+    )
   })
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
@@ -134,15 +173,35 @@ export const register: Register = on => {
       additional_tokens: number
       reason: string
     }
-    if (!Number.isFinite(asked) || asked <= 0) {
-      return { deny: 'additional_tokens must be a positive number.' }
+    if (!Number.isFinite(asked) || asked < 0) {
+      return { deny: 'additional_tokens must be 0 or more.' }
+    }
+
+    const { grantedLimit, isWarned } = await read($, extension)
+    if (asked === 0) {
+      if (grantedLimit === null) return { result: 'Nothing was extended.' }
+      // Still warned: whoever ends an extension needn't be offered the next.
+      await update($, extension, () => ({ ...NONE, isWarned: true }))
+      $.ui.toast(`Context extension ended: ${reason}`)
+      return {
+        result:
+          'The extension has ended: automatic compaction runs at its usual ' +
+          'size again, which can be right away.',
+      }
     }
 
     const limits = await readLimits($)
     if (limits === null) {
       return { result: 'Automatic compaction is off: nothing to put off.' }
     }
-    const { limit, ceiling } = limits
+    const { threshold, limit, ceiling } = limits
+    if (!isWarned) {
+      return {
+        deny:
+          `Compaction isn't close: it runs near ${inThousands(limit)} tokens. ` +
+          'You will be warned before that, and can extend then if you need to.',
+      }
+    }
     const granted = Math.min(limit + Math.min(asked, MAX_STEP), ceiling)
     if (granted <= limit) {
       return {
@@ -156,12 +215,14 @@ export const register: Register = on => {
       ...now,
       grantedLimit: granted,
       isWarned: false,
+      remindAt: threshold + REMINDER_STEP,
     }))
     $.ui.toast(`Context extended to ${inThousands(granted)}: ${reason}`)
     return {
       result:
         `Automatic compaction is put off until about ${inThousands(granted)} ` +
-        'tokens. You will be warned again shortly before that.',
+        'tokens. When the work you need it for is done, end the extension: ' +
+        'call this again with additional_tokens 0.',
     }
   })
 
