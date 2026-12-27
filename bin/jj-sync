@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# Fetch, rebase every stack onto trunk(), tug, and push; or, if that would
+# create conflicts in the current stack, change nothing and say where.
+#
+# Usage: jj-sync          (jj pull is the variant that takes the conflicts)
+#        jj-sync --test   run this script's tests in scratch repos
+#
+# Everything up to the push runs with --no-integrate-operation, which records an
+# operation without making it part of the op log or touching the working copy.
+# Only a result without new conflicts becomes the state of the repo, in one step.
+# The alternative, running for real and undoing with "jj op restore" on failure,
+# would also undo whatever other agents did to the repo in the meantime.
+#
+# If the repo or a file in any workspace changes during the rehearsal, start over
+# instead of integrating: jj would merge the two operations, and commits that
+# both sides rewrote would become divergent. That leaves only the moment (tens of
+# milliseconds) around "jj op integrate" for that to happen. Repeating the
+# commands for real instead takes long enough that agents committing in the
+# meantime reliably ended up with stale workspaces and divergent commits.
+#
+# Tugging comes after the rebase because a local main that was tugged ahead of
+# an outdated main@origin turns into a conflicted bookmark on fetch.
+set -euo pipefail
+
+die() {
+  echo "jj-sync: $1" >&2
+  exit 1
+}
+
+current_op() {
+  jj --ignore-working-copy op log --no-graph --no-pager -n 1 -T 'id.short()'
+}
+
+# log at the operation $op; usage: query REVSET TEMPLATE
+query() {
+  jj --at-op "$op" log --no-graph --no-pager -r "$1" -T "$2"
+}
+
+# run a jj command on top of $op without integrating it, and advance $op
+rehearse() {
+  local out new
+  if ! out=$(jj --at-op "$op" --no-integrate-operation --color never \
+      "$@" 2>&1); then
+    printf '%s\n' "$out" >&2
+    die "\"jj $1\" failed in rehearsal; nothing changed"
+  fi
+  new=$(sed -n 's/^Operation left uncommitted.*: \([0-9a-f]*\)$/\1/p' \
+    <<< "$out" | tail -n 1)
+  # commands that change nothing create no operation
+  op=${new:-$op}
+}
+
+# conflicted or divergent commits and conflicted bookmarks at $op, one "kind id"
+# per line
+problems() {
+  {
+    query 'conflicts() & mutable()' '"conflict " ++ change_id ++ "\n"'
+    query 'divergent() & mutable()' '"divergent " ++ change_id ++ "\n"'
+    jj --at-op "$op" bookmark list --no-pager --conflicted \
+      -T 'if(!remote, "bookmark " ++ name ++ "\n")'
+  } | sort -u
+}
+
+# those that are not in $before; usage: new_problems KIND
+new_problems() {
+  comm -13 <(printf '%s\n' "$before") <(problems) | sed -n "s/^$1 //p"
+}
+
+# usage: any_of CHANGE_ID... ; a revset of the visible commits with those ids
+any_of() {
+  local revset='none()' id
+  for id in "$@"; do revset="$revset | change_id($id)"; done
+  echo "($revset)"
+}
+
+# usage: describe_commits CHANGE_ID...
+describe_commits() {
+  query "$(any_of "$@")" \
+    '"  " ++ change_id.shortest(8) ++ " "
+      ++ coalesce(description.first_line(), "(no description set)") ++ "\n"' >&2
+}
+
+other_workspaces() {
+  local root
+  jj --ignore-working-copy workspace list -T 'root ++ "\n"' |
+    while IFS= read -r root; do
+      # the directory of a workspace can be deleted without forgetting it
+      if [ -d "$root/.jj" ] && ! [ "$root" -ef . ]; then echo "$root"; fi
+    done
+}
+
+# Rebasing the commit of another workspace makes that workspace stale, and
+# updating a stale workspace moves edits it has not snapshotted out of its
+# directory into a divergent commit. So all of them have to be snapshotted.
+snapshot() {
+  local root
+  while IFS= read -r root; do
+    [ -n "$root" ] || continue
+    jj -R "$root" status --no-pager > /dev/null 2>&1 ||
+      echo "jj-sync: could not snapshot the workspace at $root" >&2
+  done <<< "$(other_workspaces)"
+  jj status --no-pager > /dev/null || die "nothing changed"
+}
+
+# Advances $op from $start to the synced state, or exits if that has conflicts.
+# Fills held with the change ids of the stacks that were left in place.
+rehearse_sync() {
+  local fetched stacks held_now new_held root bad
+
+  rehearse git fetch
+  fetched=$op
+
+  # Same stacks as the rebase-all alias, leaving out more of them until the
+  # rest rebases without conflicts
+  held=()
+  while :; do
+    op=$fetched
+    stacks="roots(trunk()..) & mutable() & ~(::saved())"
+    stacks="$stacks & ~$(any_of ${held[@]+"${held[@]}"})"
+    rehearse rebase --skip-emptied -s "$stacks" -d 'trunk()'
+    bad=$(new_problems conflict)
+    [ -n "$bad" ] || break
+
+    # shellcheck disable=SC2086 # one id per word
+    new_held="roots(trunk()..) & ::$(any_of $bad)"
+    if [ -n "$(query "($new_held) & ::@" 'change_id')" ]; then
+      echo "jj-sync: rebasing the current stack would conflict in:" >&2
+      # shellcheck disable=SC2086
+      describe_commits $bad
+      die "nothing changed. Run \"jj pull\" to take the conflicts and resolve them"
+    fi
+    held_now=" ${held[*]-} "
+    while IFS= read -r root; do
+      case "$held_now" in *" $root "*) root= ;; esac
+      [ -z "$root" ] || held+=("$root")
+    done <<< "$(query "$new_held" 'change_id ++ "\n"')"
+    # the fetch itself rebases commits whose parents the remote abandoned
+    if [ "$held_now" = " ${held[*]-} " ]; then
+      echo "jj-sync: fetching would conflict in:" >&2
+      # shellcheck disable=SC2086
+      describe_commits $bad
+      die "nothing changed. Run \"jj pull\" to take the conflicts and resolve them"
+    fi
+  done
+  rehearse simplify-parents
+
+  bad=$(new_problems bookmark | paste -sd ' ' -)
+  [ -z "$bad" ] || die "these bookmarks moved both here and on the remote: $bad
+Nothing changed. Run \"jj git fetch\", then \"jj bookmark set\" each to the commit you want"
+
+  # the same as jj-tug, which can't run in a rehearsal
+  if [ -n "$(query 'tug_pending()' 'change_id')" ]; then
+    if [ -n "$(query 'tug_blockers(tug_from())' 'change_id')" ]; then
+      rehearse rebase -r 'tug_blockers(tug_from())' -B @
+      bad=$(new_problems conflict)
+      if [ -n "$bad" ]; then
+        echo "jj-sync: tugging would conflict in:" >&2
+        # shellcheck disable=SC2086
+        describe_commits $bad
+        die "nothing changed. Run \"jj pull\" and \"jj tug\" to take the conflicts"
+      fi
+    fi
+    rehearse bookmark move --from 'tug_from()' --to 'tug_to()'
+  fi
+}
+
+sync() {
+  local op start before held root bad attempt
+
+  for attempt in 1 2 3 4; do
+    [ "$attempt" -lt 4 ] ||
+      die "the repo keeps changing; nothing changed, so run it again later"
+    snapshot
+    start=$(current_op)
+    op=$start
+    before=$(problems)
+    echo "Fetching and rehearsing..." >&2
+    rehearse_sync
+    snapshot
+    [ "$(current_op)" != "$start" ] || break
+    echo "jj-sync: the repo changed during the rehearsal, starting over" >&2
+  done
+
+  if [ "$op" != "$start" ]; then
+    before=$(problems)
+    jj op integrate "$op"
+    jj workspace update-stale
+    while IFS= read -r root; do
+      [ -n "$root" ] || continue
+      jj -R "$root" workspace update-stale --quiet ||
+        echo "jj-sync: could not update the workspace at $root" >&2
+    done <<< "$(other_workspaces)"
+  fi
+
+  if [ "${#held[@]}" -gt 0 ]; then
+    echo "jj-sync: left these stacks in place, rebasing them would conflict:" >&2
+    describe_commits "${held[@]}"
+  fi
+
+  op=$(current_op)
+  bad=$(new_problems '[a-z]*')
+  if [ -n "$bad" ]; then
+    echo "jj-sync: something changed the repo at the same moment. Now conflicted" >&2
+    echo "or divergent:" >&2
+    comm -13 <(printf '%s\n' "$before") <(problems) | sed 's/^/  /' >&2
+    die "synced, but not pushing. Fix these (see \"jj log\"), then run \"jj push\""
+  fi
+  jj-push
+}
+
+run_tests() {
+  local bin tmp real_jj failures=0 out status
+  bin=$(cd "$(dirname "$0")" && pwd)
+  real_jj=$(command -v jj)
+  tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/jj-sync.XXXXXX")" && pwd -P)
+  # shellcheck disable=SC2064 # expand now, tmp is local
+  trap "rm -rf '$tmp'" EXIT
+  export JJ_CONFIG="$bin/../jj.symconfig/config.toml"
+  unset JJ_WORKSPACE_ROOT
+
+  # jj that runs $RACE before the first command whose arguments match $RACE_AT
+  mkdir "$tmp/shim"
+  cat > "$tmp/shim/jj" << EOF
+#!/usr/bin/env bash
+if [ -n "\${RACE:-}" ] && [[ "\$*" == *"\$RACE_AT"* ]] &&
+    mkdir "\$RACE_ONCE" 2> /dev/null; then
+  PATH="${real_jj%/*}:\$PATH" bash -c "\$RACE" > /dev/null 2>&1
+fi
+exec "$real_jj" "\$@"
+EOF
+  chmod +x "$tmp/shim/jj"
+  export PATH="$tmp/shim:$bin:$PATH"
+
+  # A stack of three commits and a private one, on a trunk that has since
+  # moved. usage: setup NAME REMOTE_FILE (mine conflicts with "local 2")
+  setup() {
+    echo "== $1"
+    cd "$tmp"
+    git init -q --bare -b main "$1.git"
+    jj git init --quiet --colocate "$1" 2> /dev/null
+    cd "$1"
+    jj git remote add origin "$tmp/$1.git"
+    echo base > base
+    jj ci --quiet -m base
+    jj bookmark create --quiet main -r @-
+    jj bookmark track --quiet main --remote origin 2> /dev/null
+    jj git push --quiet -b main
+    jj config set --repo 'revset-aliases."trunk()"' main@origin
+    git clone -q "$tmp/$1.git" "$tmp/$1-remote"
+    remote_commit "$2"
+    local i
+    for i in 1 2; do
+      echo "$i" > "mine$i"
+      jj ci --quiet -m "local $i"
+    done
+    echo p > p
+    jj ci --quiet -m "priv: p"
+    echo 3 > mine3
+    jj ci --quiet -m "local 3"
+    echo wip > wip
+    jj status > /dev/null
+  }
+  remote_commit() {
+    (
+      cd "$tmp/${PWD##*/}-remote"
+      echo theirs > "$1"
+      git add .
+      git -c user.name=t -c user.email=t@example.com commit -qm "remote $1"
+      git push -q origin HEAD:main
+    )
+  }
+  run() {
+    status=0
+    out=$("$bin/jj-sync" 2>&1) || status=$?
+  }
+  has() { [ -n "$(jj log --no-graph -r "$1" -T 'change_id')" ]; }
+  lacks() { ! has "$1"; }
+  subject() { echo "description(substring:\"$1\")"; }
+  # usage: check COMMAND ARGS...
+  check() {
+    if ! "$@"; then
+      echo "FAILED: $*" >&2
+      printf '%s\n' "$out" | sed 's/^/  | /' >&2
+      failures=$((failures + 1))
+    fi
+  }
+  clean() {
+    check lacks 'conflicts()'
+    check lacks 'divergent()'
+  }
+  synced() {
+    check [ "$status" -eq 0 ]
+    check has "main@origin & main & $(subject 'local 3')"
+    check lacks "main@origin.. & $(subject 'local ')"
+    clean
+  }
+  untouched() {
+    check [ "$status" -eq 1 ]
+    check [ "$(current_op)" = "$1" ]
+    clean
+  }
+  local before_op
+
+  setup clean theirs
+  run
+  synced
+  check has "@- & $(subject 'priv: p')"
+  before_op=$(current_op)
+  run
+  check [ "$status" -eq 0 ]
+  check [ "$(current_op)" = "$before_op" ]
+
+  setup conflict mine2
+  before_op=$(current_op)
+  run
+  untouched "$before_op"
+  check grep -q 'local 2' <<< "$out"
+
+  setup conflict-after-tug mine2
+  jj tug > /dev/null 2>&1
+  before_op=$(current_op)
+  run
+  untouched "$before_op"
+
+  setup clean-after-tug-and-fetch theirs
+  jj tug > /dev/null 2>&1
+  jj git fetch --quiet
+  run
+  synced
+
+  setup tug-conflict theirs
+  jj new --quiet "$(subject 'local 3')"
+  echo changed > p
+  jj ci --quiet -m "local 4 depends on priv"
+  before_op=$(current_op)
+  run
+  untouched "$before_op"
+  check grep -q 'tugging would conflict' <<< "$out"
+
+  setup unrelated-stack theirs
+  jj new --quiet main -m side
+  echo side > side
+  jj new --quiet "$(subject 'local 3')"
+  remote_commit side
+  run
+  synced
+  check has "$(subject side) & ~(main::) & mutable()"
+  check grep -q 'left these stacks' <<< "$out"
+
+  setup bookmark-conflict theirs
+  jj new --quiet main -m feature
+  jj bookmark create --quiet feature
+  echo 1 > feature
+  jj bookmark track --quiet feature --remote origin 2> /dev/null
+  jj git push --quiet -b feature
+  (
+    cd "$tmp/bookmark-conflict-remote"
+    git fetch -q
+    git checkout -q feature
+    git -c user.name=t -c user.email=t@example.com \
+      commit -q --amend -m "feature amended"
+    git push -qf origin feature
+  )
+  jj describe --quiet -m "feature, reworded here"
+  jj new --quiet "$(subject 'local 3')"
+  before_op=$(current_op)
+  run
+  untouched "$before_op"
+  check grep -q 'moved both here and on the remote: feature' <<< "$out"
+
+  setup workspace theirs
+  jj workspace add --quiet ../workspace-2 -r "$(subject 'local 2')" 2> /dev/null
+  echo unsnapshotted > ../workspace-2/edit
+  run
+  synced
+  check [ -f ../workspace-2/edit ]
+  check [ -f ../workspace-2/theirs ]
+  check jj -R ../workspace-2 status > /dev/null
+
+  setup deleted-workspace theirs
+  jj workspace add --quiet ../deleted-2 -r "$(subject 'local 2')" 2> /dev/null
+  rm -rf ../deleted-2
+  run
+  synced
+
+  export RACE RACE_AT RACE_ONCE
+  setup race-in-rehearsal theirs
+  RACE='jj describe -m racing' RACE_AT='git fetch' RACE_ONCE="$tmp/once1"
+  run
+  check [ -d "$RACE_ONCE" ]
+  check grep -q 'starting over' <<< "$out"
+  synced
+
+  setup edits-in-rehearsal theirs
+  jj workspace add --quiet ../edits-2 -r "$(subject 'local 2')" 2> /dev/null
+  RACE='echo x > late; echo x > ../edits-2/late'
+  RACE_AT='git fetch' RACE_ONCE="$tmp/once2"
+  run
+  synced
+  check [ -f late ]
+  check [ -f ../edits-2/late ]
+
+  setup race-every-time theirs
+  # shellcheck disable=SC2016 # expanded when it runs
+  RACE='jj describe -m "racing $RANDOM$RANDOM"; rmdir "$RACE_ONCE"'
+  RACE_AT='git fetch' RACE_ONCE="$tmp/once3"
+  run
+  check [ "$status" -eq 1 ]
+  check grep -q 'keeps changing' <<< "$out"
+  check lacks "$(subject 'remote theirs')"
+  clean
+
+  setup race-at-integrate theirs
+  RACE='jj describe -m racing' RACE_AT='op integrate' RACE_ONCE="$tmp/once4"
+  run
+  check [ -d "$RACE_ONCE" ]
+  check [ "$status" -eq 1 ]
+  check grep -q 'not pushing' <<< "$out"
+  check lacks "main@origin & $(subject 'local 3')"
+
+  setup race-on-remote theirs
+  RACE="cd '$tmp/race-on-remote-remote' && echo x > x && git add . &&
+    git -c user.name=t -c user.email=t@example.com commit -m x &&
+    git push origin HEAD:main"
+  RACE_AT='op integrate' RACE_ONCE="$tmp/once5"
+  run
+  check [ -d "$RACE_ONCE" ]
+  check [ "$status" -ne 0 ]
+  clean
+  run
+  synced
+
+  RACE=
+  if [ "$failures" -gt 0 ]; then
+    echo "$failures checks failed" >&2
+    return 1
+  fi
+  echo "all passed"
+}
+
+case "${1:-}" in
+  "") ;;
+  --test) run_tests; exit ;;
+  *) echo "Usage: jj sync" >&2; exit 2 ;;
+esac
+
+[ -z "${JJ_WORKSPACE_ROOT:-}" ] || cd "$JJ_WORKSPACE_ROOT"
+cd "$(jj --ignore-working-copy root)"
+sync

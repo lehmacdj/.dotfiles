@@ -32,7 +32,8 @@ pull = ["util", "exec", "--", "bash", "-c", "jj git fetch && jj rebase-all && jj
 # (bin/jj-push -> bin/jj-gitleaks); `jj git push` skips the scan
 push = ["util", "exec", "--", "jj-push"]
 sq = ["squash"]
-pp = ["util", "exec", "--", "bash", "-c", "jj pull && jj push"]
+# pull, tug and push, but changes nothing if that would conflict
+sync = ["util", "exec", "--", "jj-sync"]
 tug = ["util", "exec", "--", "jj-tug"]
 track = ["bookmark", "track"]
 untrack = ["bookmark", "untrack"]
@@ -75,12 +76,17 @@ merge-tool-edits-conflict-markers = true
 'push_point()' = "coalesce(roots(unpushable() & mutable()) & ::@, @)"
 # bookmarks targeted by `jj tug` (shared by bin/jj-tug and zsh/prompt.zsh)
 'tug_from()' = 'heads(::push_point() & bookmarks())'
+# where `jj tug` moves them (shared by bin/jj-tug and bin/jj-sync)
+'tug_to()' = 'coalesce(push_point() ~ unpushable(), push_point()- ~ unpushable() & bookmarks()::)'
 # commits `jj tug` would move a bookmark past; empty when there is nothing to
 # tug. Goes up to @- even past private commits, since `jj tug` rebases those out
 # of the way, but includes @ only if nothing below it is unpushable, i.e. when
 # it is the push_point(). x::y rather than x..y because x..y is all of history
 # in a repo without bookmarks.
 'tug_pending()' = '(tug_from()::(@- | push_point())) ~ tug_from() ~ unpushable()'
+# unpushable commits that keep pushable ones above `from` from being tugged;
+# `jj tug` rebases them out of the way (shared by bin/jj-tug and bin/jj-sync)
+'tug_blockers(from)' = '(from..@-) & unpushable() & ::((from..@-) ~ unpushable())'
 'no_description()' = "description(regex:'^$')"
 # commits that would be removed if we left them to edit something else
 'ephemeral()' = "no_description() & empty()"
