@@ -97,7 +97,13 @@ merge-tool-edits-conflict-markers = true
 'staged()' = 'push_point():: ~ unpushable() ~ @'
 'hidden()' = "description(regex:'^[^:]*\\(hidden\\)[^:]*:')"
 
+[templates]
+commit_trailers = 'claude_session_trailer'
+
 [template-aliases]
+# empty by default; the jj function in shell/aliases.sh overrides it when
+# Claude Code runs jj
+claude_session_trailer = '""'
 # remove/replace characters from a string that aren't valid in bookmarks/branch
 # names
 'bookmarkify(str)' = '''

@@ -408,6 +408,18 @@ vid () {
 alias isodate='date -u +"%Y-%m-%d"'
 alias isots='date -u +"%Y-%m-%dT%H:%M:%SZ"'
 
+# Record the Claude Code session in descriptions it writes
+# (see claude_session_trailer in jj.symconfig/config.toml). Checks CLAUDECODE
+# too because bin/subagent strips it but not CLAUDE_CODE_SESSION_ID, so other
+# agents' commits would otherwise be credited to the parent Claude session.
+function jj () {
+    if [ -n "$CLAUDECODE" ] && [ -n "$CLAUDE_CODE_SESSION_ID" ]; then
+        command jj --config "template-aliases.claude_session_trailer='\"Claude-Session: $CLAUDE_CODE_SESSION_ID\"'" "$@"
+    else
+        command jj "$@"
+    fi
+}
+
 # clone a github repo (if not already cloned) and cd into it; a bare <repo>
 # finds an already cloned repo when exactly one owner has a repo by that name
 ghr () {
