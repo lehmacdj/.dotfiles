@@ -23,7 +23,10 @@ const WARNING_MARGIN = 40_000
  * word: the engine summarizes ahead of time, this long before its threshold,
  * and what comes after that summary stays as it is. Measured in transcripts of
  * 2.1.357 and 2.1.358 with a threshold of 367k. It doesn't hold after an
- * extension: there is no summary ready then, and only a few messages are kept.
+ * extension: the engine uses up the ready summary before it asks whether to
+ * compact, so the first skip discards it, and it doesn't prepare another (seen
+ * on 2.1.358). Only a few messages are kept then. Letting `precompute` through
+ * near the granted limit doesn't help, since it never fires there.
  */
 const KEPT_TAIL = 45_000
 
