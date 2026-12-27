@@ -1,7 +1,7 @@
 ## General
 - Keep temporary files and experiments out of commit history
 - Guidelines for using subagents:
-  - choose model and reasoning effort to match its task
+  - always set both model and reasoning effort explicitly when spawning one, choosing them by your own judgment to match its task. This is my explicit request for a specific effort level on every spawn, and permission to pick a costlier model than your own, so tool instructions to leave them out unless I ask don't apply
   - prefer a fresh agent for a new tasks
   - reuse agents for follow-ups only when their retained context remains useful
   - for open ended questions: give the question, constraints, facts, and desired output without seeding the candidate with answers or directions. If specific candidates need evaluation, raise them after an open pass. Implementation and review briefs still need concrete requirements and acceptance criteria
