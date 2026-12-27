@@ -2,7 +2,16 @@
 set -euo pipefail
 
 # Usage: jj-regen
-# Regenerates all mutable commits with descriptions starting with "regen:"
+# Regenerates all mutable commits with descriptions starting with "regen:" by
+# running the lines of the description that start with "$ ", e.g.:
+#
+#   regen: update the lockfile
+#
+#   $ npm install
+#
+# Commands need the prefix so that prose and trailers (Co-Authored-By, or the
+# Claude-Session that jj adds by itself, see jj.symconfig/config.toml) are not
+# run: a trailer's key can't contain "$" or a space.
 
 original_change="$(jj show '@' --template change_id --no-patch 2>/dev/null)"
 empty_change_parent="$(jj show '(@ & ephemeral())-' --template change_id --no-patch 2>/dev/null || true)"
@@ -24,13 +33,14 @@ while IFS= read -r change_id; do
     jj show "$change_id" --no-patch --template '
     description
       .lines()
-      .filter(|s| !s.starts_with("regen:"))
-      .filter(|s| s.len() > 0)
+      .filter(|s| s.starts_with("$ "))
+      .map(|s| s.remove_prefix("$ "))
       .join("\n")
   ')"
 
   if [ -z "$commands" ]; then
-    echo "Warning: No commands found in commit $change_id, skipping" >&2
+    echo "Warning: No commands (lines starting with '$ ') found in commit" \
+      "$change_id, skipping" >&2
     continue
   fi
 
