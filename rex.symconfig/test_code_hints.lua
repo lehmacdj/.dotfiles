@@ -114,7 +114,7 @@ end)
 
 -- == 3. Claude Code VT rendering =============================================
 
-test("claude inline code, untagged block, highlighted block, wrap, chrome", function()
+test("claude fenced blocks (untagged, highlighted, wrapped) skip inline code and chrome", function()
   local vt = table.concat({
     -- User prompt bubble (bg 50,50,50) should be ignored
     "\27[0m\27[48;2;50;50;50m  \27[38;5;6mecho\27[48;2;50;50;50m ignored\27[0m",
@@ -154,8 +154,6 @@ test("claude inline code, untagged block, highlighted block, wrap, chrome", func
     "git diff --stat",
     "for f in *.lua; do\n  echo \"checking $f\"\ndone\ncurl -sS https://example.com/api \\\n  -H \"Authorization: Bearer token\" \\\n  | jq '.items[]'",
     "find /Users/devin/.dotfiles -maxdepth 3 -type f -name '*.lua' -exec grep -Hn 'rex.action' {} + | sort -u",
-    "pbcopy",
-    "jj status",
   }
   assert_texts(ch.extract(vt, { agent = "claude", columns = 80 }), expected)
   -- Also works via screen-chrome auto-detection (e.g. over ssh)
@@ -164,7 +162,7 @@ end)
 
 -- == 4. Codex VT rendering ===================================================
 
-test("codex inline code, highlighted blocks, string collision, wrap, chrome", function()
+test("codex fenced blocks skip inline code and chrome", function()
   local vt = table.concat({
     -- User prompt bubble (bg 74,77,84) should be ignored
     "\27[0m\27[48;2;74;77;84m  \27[38;2;137;180;250mecho\27[48;2;74;77;84m ignored\27[0m",
@@ -187,8 +185,6 @@ test("codex inline code, highlighted blocks, string collision, wrap, chrome", fu
 
   local expected = {
     "echo \"one\" && echo \"two\" && echo \"three\" && echo \"four\" && echo \"five\" && echo \"six\"",
-    "pbcopy",
-    "jj status",
   }
   assert_texts(ch.extract(vt, { agent = "codex", columns = 80 }), expected)
   assert_texts(ch.extract(vt, { agent = nil, columns = 80 }), expected)
@@ -196,7 +192,7 @@ end)
 
 -- == 5. Agy VT rendering =====================================================
 
-test("agy inline code, tagged and untagged blocks, wrap, OSC8, spinner skip", function()
+test("agy fenced blocks (tagged, untagged, wrapped, OSC8) skip inline code and chrome", function()
   local vt = table.concat({
     "\27[0m\27[1m\27[38;5;4m> user prompt with `ignored_backtick`\27[0m",
     "",
@@ -225,8 +221,6 @@ test("agy inline code, tagged and untagged blocks, wrap, OSC8, spinner skip", fu
     "git diff --stat",
     "curl -sS https://example.com/api \\\n  | jq '.items[]'",
     "find /Users/devin/.dotfiles -maxdepth 3 -type f -name '*.lua' -exec grep -Hn 'rex.action' {} + | sort -u",
-    "pbcopy",
-    "jj status",
   }
   assert_texts(ch.extract(vt, { agent = "agy", columns = 80 }), expected)
   assert_texts(ch.extract(vt, { agent = "ssh", columns = 80 }), expected)

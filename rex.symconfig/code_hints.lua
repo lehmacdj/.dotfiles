@@ -4,8 +4,10 @@
 --   1. Invisible SGR underline-color tags: \e[58:2:1:2:N m ... \e[59m (N >= 4)
 --      (N = 3 is reserved for zsh/prompt.zsh's RPROMPT and stripped.)
 --   2. Literal backticks: `inline` and fenced ```...``` blocks.
---   3. Rendered Markdown inline code and fenced code blocks from claude, codex,
---      and agy, reconstructing TUI hard-wrapped lines using pane width.
+--   3. Rendered Markdown fenced code blocks from claude, codex, and agy,
+--      reconstructing TUI hard-wrapped lines using pane width. (LLM inline
+--      code spans are intentionally skipped so prose identifiers don't flood
+--      the picker.)
 
 local M = {}
 
@@ -618,17 +620,15 @@ end
 
 local function extract_claude(lines, body_end, columns)
   local results = {}
-  local is_code = {}
 
-  -- Pass 1: identify code-block lines (untagged periwinkle blocks, plus
-  -- contiguous non-blank paragraphs containing syntax-highlighted lines).
+  -- Identify code-block lines: untagged periwinkle blocks, plus contiguous
+  -- non-blank paragraphs containing syntax-highlighted lines.
   local i = 1
   while i <= body_end do
     local cls = classify_claude_line(lines[i])
     if cls == "untagged" then
       local j = i
       while j <= body_end and classify_claude_line(lines[j]) == "untagged" do
-        is_code[j] = true
         j = j + 1
       end
       local block = {}
@@ -654,10 +654,7 @@ local function extract_claude(lines, body_end, columns)
       end
       if has_hl then
         local block = {}
-        for k = i, j - 1 do
-          is_code[k] = true
-          block[#block + 1] = lines[k]
-        end
+        for k = i, j - 1 do block[#block + 1] = lines[k] end
         local text = assemble_code_block(block, columns, "claude")
         if text ~= "" then
           results[#results + 1] = { line = j - 1, text = text, kind = "block" }
@@ -666,31 +663,6 @@ local function extract_claude(lines, body_end, columns)
       i = j
     else
       i = i + 1
-    end
-  end
-
-  -- Pass 2: inline code spans (periwinkle RGB 177,185,249) on non-code lines.
-  for idx = 1, body_end do
-    local l = lines[idx]
-    if not is_code[idx] and not is_claude_user_or_chrome(l) then
-      local buf = {}
-      local function flush_inline()
-        if #buf > 0 then
-          local text = trim(table.concat(buf))
-          if text ~= "" then
-            results[#results + 1] = { line = idx, text = text, kind = "inline" }
-          end
-          buf = {}
-        end
-      end
-      for _, r in ipairs(l.runs) do
-        if fg_is_rgb(r.fg, 177, 185, 249) and not r.osc8 then
-          buf[#buf + 1] = r.text
-        else
-          flush_inline()
-        end
-      end
-      flush_inline()
     end
   end
 
@@ -726,16 +698,14 @@ end
 
 local function extract_codex(lines, body_end, columns)
   local results = {}
-  local is_code = {}
 
-  -- Pass 1: fenced syntax-highlighted code blocks (every token has RGB fg).
+  -- Fenced syntax-highlighted code blocks (every token has RGB fg).
   local i = 1
   while i <= body_end do
     if is_codex_code_line(lines[i]) then
       local j = i
       local block = {}
       while j <= body_end and is_codex_code_line(lines[j]) do
-        is_code[j] = true
         block[#block + 1] = lines[j]
         j = j + 1
       end
@@ -746,31 +716,6 @@ local function extract_codex(lines, body_end, columns)
       i = j
     else
       i = i + 1
-    end
-  end
-
-  -- Pass 2: inline code (Catppuccin green 166,227,161) on non-code lines.
-  for idx = 1, body_end do
-    local l = lines[idx]
-    if not is_code[idx] and not is_codex_user_or_chrome(l) then
-      local buf = {}
-      local function flush_inline()
-        if #buf > 0 then
-          local text = trim(table.concat(buf))
-          if text ~= "" then
-            results[#results + 1] = { line = idx, text = text, kind = "inline" }
-          end
-          buf = {}
-        end
-      end
-      for _, r in ipairs(l.runs) do
-        if fg_is_rgb(r.fg, 166, 227, 161) and not r.osc8 then
-          buf[#buf + 1] = r.text
-        else
-          flush_inline()
-        end
-      end
-      flush_inline()
     end
   end
 
@@ -805,16 +750,14 @@ end
 
 local function extract_agy(lines, body_end, columns)
   local results = {}
-  local is_code = {}
 
-  -- Pass 1: fenced code blocks (indent >= 4, every token uses 256-color >= 16).
+  -- Fenced code blocks (indent >= 4, every token uses 256-color >= 16).
   local i = 1
   while i <= body_end do
     if is_agy_code_line(lines[i]) then
       local j = i
       local block = {}
       while j <= body_end and is_agy_code_line(lines[j]) do
-        is_code[j] = true
         block[#block + 1] = lines[j]
         j = j + 1
       end
@@ -825,36 +768,6 @@ local function extract_agy(lines, body_end, columns)
       i = j
     else
       i = i + 1
-    end
-  end
-
-  -- Pass 2: inline code (bright blue 38;5;12, non-bold, non-OSC8).
-  -- Assistant lines in agy are always indented >= 2 spaces; requiring that
-  -- skips column-0 UI elements like the shimmer spinner animation.
-  for idx = 1, body_end do
-    local l = lines[idx]
-    if not is_code[idx] and not is_agy_user_line(l)
-      and l.indent and l.indent >= 2
-      and not l.rtrim:find("Antigravity CLI", 1, true)
-    then
-      local buf = {}
-      local function flush_inline()
-        if #buf > 0 then
-          local text = trim(table.concat(buf))
-          if text ~= "" then
-            results[#results + 1] = { line = idx, text = text, kind = "inline" }
-          end
-          buf = {}
-        end
-      end
-      for _, r in ipairs(l.runs) do
-        if fg_is_256(r.fg, 12) and not r.bold and not r.osc8 then
-          buf[#buf + 1] = r.text
-        else
-          flush_inline()
-        end
-      end
-      flush_inline()
     end
   end
 
