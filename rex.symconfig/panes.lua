@@ -54,6 +54,19 @@ local function locate(block_id, session_id)
   error("The pane isn't in a tab", 0)
 end
 
+-- Other blocks in the same tab layer as `block_id`.
+function M.siblings(block_id)
+  local found = {}
+  local ok, at = pcall(locate, block_id)
+  if not ok or not at then return found end
+  for _, block in ipairs(at.layer.blocks or {}) do
+    if block.block_id ~= block_id then
+      found[#found + 1] = block
+    end
+  end
+  return found
+end
+
 local function set_ratio(split, ratio)
   check(rex.session.resize_pane({
     direction = split.direction,

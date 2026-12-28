@@ -1,6 +1,7 @@
 -- Stand-ins for kitty's hints kitten. Rex has no hint labels, so matches from
 -- the end of the pane are listed in the command palette, newest first.
 
+local code_hints = require("code_hints")
 local panes = require("panes")
 
 local TERMINAL = "com.superlogical.terminal"
@@ -41,32 +42,115 @@ local function find_urls(line)
   return urls
 end
 
-local function find_backticked(line)
-  local found = {}
-  for text in line:gmatch("`+([^`]+)`+") do
-    text = text:match("^%s*(.-)%s*$")
-    if text ~= "" then found[#found + 1] = text end
-  end
-  return found
-end
-
 local function find_prs(line)
   local found = {}
   for number in line:gmatch("#(%d+)") do found[#found + 1] = "#" .. number end
   return found
 end
 
--- Rex 1.0.1 has no method for pasting, so this types the text, marked as a paste
--- if the program asked for that.
+local function pane_code_hints(block_id)
+  local reply = rex.block.call(TERMINAL, "format", {
+    block_id = block_id,
+    format = "vt",
+    unwrap = true,
+    trim = true,
+  })
+  if not reply or not reply.content then return {}, nil end
+  local proc = rex.block.call(TERMINAL, "process", { block_id = block_id })
+  local fg = proc and proc.foreground
+  local agent = fg and (fg.name or fg.argv0)
+  local size = rex.block.call(TERMINAL, "size", { block_id = block_id })
+  local cols = size and size.columns
+  return code_hints.extract(reply.content, { agent = agent, columns = cols }), agent
+end
+
+local function format_code_item(id, entry, source_label)
+  local text = entry.text
+  local first, rest = text:match("^([^\n]*)\n(.*)$")
+  local detail
+  if first then
+    local line_count = 1
+    for _ in text:gmatch("\n") do line_count = line_count + 1 end
+    local lines_label = line_count .. " lines"
+    detail = source_label and (source_label .. " · " .. lines_label) or lines_label
+    local summary = rest:gsub("%s*\n%s*", " ↵ ")
+    if #summary > 400 then summary = summary:sub(1, 397) .. "…" end
+    return {
+      id = id,
+      title = first ~= "" and first or "(blank line)",
+      subtitle = summary,
+      detail = detail,
+      icon = "code",
+    }
+  end
+  return {
+    id = id,
+    title = text,
+    detail = source_label,
+    icon = entry.kind == "block" and "code" or "terminal",
+  }
+end
+
+local function pick_code(ctx, title, include_siblings)
+  local focused = panes.focused(ctx)
+  local sources = { { block_id = focused, label = nil } }
+  if include_siblings then
+    for _, block in ipairs(panes.siblings(focused)) do
+      sources[#sources + 1] = { block_id = block.block_id, label = block.label }
+    end
+  end
+
+  local items, values, seen = {}, {}, {}
+  for _, src in ipairs(sources) do
+    local extracted, agent = pane_code_hints(src.block_id)
+    local label = nil
+    if src.label ~= nil then
+      label = agent and agent ~= "" and agent or src.label
+    end
+    for _, entry in ipairs(extracted) do
+      if not seen[entry.text] then
+        seen[entry.text] = true
+        local id = tostring(#items + 1)
+        values[id] = entry.text
+        items[#items + 1] = format_code_item(id, entry, label)
+      end
+    end
+  end
+
+  if #items == 0 then
+    error(include_siblings and "No matches in this tab" or "No matches in this pane", 0)
+  end
+  local chosen = rex.ui.pick({ title = title, items = items })
+  return chosen and values[chosen] or nil
+end
+
+-- Rex has no method for pasting, so this types the text, marked as a paste if
+-- the program asked for that. Keeps newlines and tabs inside bracketed paste;
+-- strips ESC and other control chars so pasted text can't break out of it.
 local function paste(block_id, text)
-  text = text:gsub("%c", "")
+  text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
+  text = text:gsub("[%z\1-\8\11-\31\127]", "")
+  local bracketed = false
   local reply = panes.check(rex.block.call(TERMINAL, "modes", { block_id = block_id }))
   for _, mode in ipairs(reply.modes) do
     if mode.name == "bracketed_paste" and mode.set then
-      text = "\27[200~" .. text .. "\27[201~"
+      bracketed = true
+      break
     end
   end
+  if bracketed then
+    text = "\27[200~" .. text .. "\27[201~"
+  else
+    -- Without bracketed paste, newlines would execute each line immediately.
+    text = text:gsub("\n+", " ")
+  end
   panes.check(rex.block.call(TERMINAL, "write", { block_id = block_id, data = text }))
+end
+
+local function copy_to_clipboard(text)
+  local res, err = rex.exec({ "/usr/bin/pbcopy" }, { stdin = text, timeout = 2 })
+  if not res then error("pbcopy failed: " .. tostring(err), 0) end
+  if not res.ok then error("pbcopy exited with code " .. tostring(res.code), 0) end
 end
 
 rex.action({
@@ -81,13 +165,21 @@ rex.action({
 
 rex.action({
   name = "paste_backticked",
-  title = "Paste Backticked Text From Pane…",
+  title = "Paste Code or Command From Tab…",
   category = "Pane",
   run = function(ctx)
-    local text = pick(ctx, "Paste", find_backticked)
-    if text then
-      paste(ctx.block_id, text)
-    end
+    local text = pick_code(ctx, "Paste", true)
+    if text then paste(panes.focused(ctx), text) end
+  end,
+})
+
+rex.action({
+  name = "copy_code",
+  title = "Copy Code or Command From Pane…",
+  category = "Pane",
+  run = function(ctx)
+    local text = pick_code(ctx, "Copy", false)
+    if text then copy_to_clipboard(text) end
   end,
 })
 

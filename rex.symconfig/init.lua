@@ -39,6 +39,7 @@ bind("alt+enter", "delayed_key")
 bind("cmd+o", "open_url")
 bind("cmd+g", "open_github_pr")
 bind("cmd+b", "paste_backticked")
+bind("cmd+shift+b", "copy_code")
 
 -- == Font size ===============================================================
 bind("cmd+shift+=", "font_step", { action = "client.font.increase" })
