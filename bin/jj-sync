@@ -273,7 +273,9 @@ EOF
     status=0
     out=$("$bin/jj-sync" 2>&1) || status=$?
   }
+  # shellcheck disable=2329
   has() { [ -n "$(jj log --no-graph -r "$1" -T 'change_id')" ]; }
+  # shellcheck disable=2329
   lacks() { ! has "$1"; }
   subject() { echo "description(substring:\"$1\")"; }
   # usage: check COMMAND ARGS...
