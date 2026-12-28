@@ -12,6 +12,7 @@
 ## Coding
 - Prefer simplicity of the finished codebase and behavior over ease of implementing a change. Compare lasting concepts, exceptions, and maintenance costs separately from implementation effort and runtime cost.
 - Convert user-facing errors into human-readable descriptions instead of showing raw domains/codes alone (keep the raw code too to maintain precision)
+- Keep builds free of warnings: resolve each one at its cause in the code. If you think one has to be ignored, or needs a changed build setting, bring it to me first
 
 ## Formatting
 - Prefer 2 space indentation unless otherwise specified; match existing indentation if it is not 2 spaces
