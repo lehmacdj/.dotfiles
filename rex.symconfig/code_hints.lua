@@ -175,6 +175,7 @@ local function parse_vt_line(raw)
   local runs = {}
   local pieces = {}
   local pos, len = 1, #raw
+  local is_prompt = false
 
   local function push(text, style)
     if text == "" then return end
@@ -213,7 +214,10 @@ local function parse_vt_line(raw)
         if final == "m" then
           apply_sgr(st, params)
           -- RPROMPT marker (zsh/prompt.zsh): discard the rest of the line
-          if st.ul_tag == 3 then break end
+          if st.ul_tag == 3 then
+            is_prompt = true
+            break
+          end
         elseif final == "C" then
           local n = tonumber(params) or 1
           push(string.rep(" ", n), plain_style)
@@ -258,6 +262,7 @@ local function parse_vt_line(raw)
     indent = indent,
     col_end = utf8_len(trimmed),
     runs = runs,
+    is_prompt = is_prompt,
   }
 end
 
@@ -386,7 +391,10 @@ local function detect_agent(lines, explicit)
         return "codex"
       end
     end
-    if t:find("^❯") or t:find("^⏺ ") or t:find("^✻ ") then
+    if t:find("^⏺ ") or t:find("^✻ ")
+      or (not l.is_prompt and t:find("^❯")
+        and i > 1 and is_hrule(lines[i - 1].rtrim))
+    then
       return "claude"
     end
   end
@@ -774,9 +782,49 @@ local function extract_agy(lines, body_end, columns)
   return results
 end
 
+-- == Turn / Command Section Detection ========================================
+
+local function is_turn_start(l, agent)
+  if agent == "claude" then
+    return line_has_bg_rgb(l, 50, 50, 50)
+  elseif agent == "codex" then
+    return line_has_bg_rgb(l, 74, 77, 84)
+  elseif agent == "agy" then
+    return is_agy_user_line(l)
+  else
+    return l.is_prompt
+  end
+end
+
+-- Assigns each line a monotonically increasing command/turn section index.
+-- Returns (sections, has_sections) where has_sections is true for agent panes
+-- or shell panes that contain at least one zsh/prompt.zsh RPROMPT marker.
+local function assign_sections(lines, body_end, agent)
+  local sections = {}
+  local sec = 0
+  local found = false
+  local in_user = false
+  for i = 1, body_end do
+    if is_turn_start(lines[i], agent) then
+      if not agent or not in_user then
+        sec = sec + 1
+      end
+      in_user = true
+      found = true
+    else
+      in_user = false
+    end
+    sections[i] = sec
+  end
+  return sections, (agent ~= nil) or found
+end
+
 -- == Public API ==============================================================
 
--- Extracts code/command snippets from a Rex VT capture, newest first.
+-- Extracts code/command snippets from a Rex VT capture: most recent command
+-- or turn first (top-to-bottom within each), then earlier ones in reverse
+-- chronological order. Falls back to bottom-to-top when no prompt/turn
+-- boundaries are present.
 -- opts: { agent = "claude"|"codex"|"agy"|nil, columns = integer|nil }
 -- Returns a list of { text = string, kind = "block"|"inline" }.
 function M.extract(vt_text, opts)
@@ -823,10 +871,20 @@ function M.extract(vt_text, opts)
     add_all(extract_backticks(lines, body_end), 3)
   end
 
-  -- Sort newest first (higher line number first; on the same line, preserve
-  -- extractor priority then left-to-right order).
+  local sections, has_sections = assign_sections(lines, body_end, agent)
+  local max_sec = sections[body_end] or 0
+
+  -- Sort most recent command/turn first, and top-to-bottom within each turn.
+  -- Fall back to newest-line-first when no prompt/turn boundaries exist.
   table.sort(raw, function(a, b)
-    if a.line ~= b.line then return a.line > b.line end
+    if has_sections then
+      local sa = sections[a.line] or max_sec
+      local sb = sections[b.line] or max_sec
+      if sa ~= sb then return sa > sb end
+      if a.line ~= b.line then return a.line < b.line end
+    else
+      if a.line ~= b.line then return a.line > b.line end
+    end
     if a.priority ~= b.priority then return a.priority < b.priority end
     return a.seq < b.seq
   end)

@@ -86,15 +86,16 @@ end)
 
 test("invisible SGR inline tags (colon, semicolon, colorspace) and RPROMPT strip", function()
   local vt = table.concat({
-    -- RPROMPT tag 58;2;1;2;3 should be stripped, not extracted
+    -- RPROMPT tag 58;2;1;2;3 should be stripped, not extracted; it also starts
+    -- a command section, so items from this command are ordered top-to-bottom.
     "\27[32m❯\27[0m ls\27[20C\27[58;2;1;2;3m~/repo main\27[0m",
     "Run \27[58:2:1:2:4mrex config reload\27[59m now",
     "Or \27[1;32;58;2;1;2;4mjj tug\27[0m and \27[58:2::1:2:4mjj status\27[59m",
   }, "\n")
   assert_texts(ch.extract(vt), {
+    "rex config reload",
     "jj tug",
     "jj status",
-    "rex config reload",
   })
 end)
 
@@ -151,9 +152,9 @@ test("claude fenced blocks (untagged, highlighted, wrapped) skip inline code and
   }, "\n")
 
   local expected = {
-    "git diff --stat",
-    "for f in *.lua; do\n  echo \"checking $f\"\ndone\ncurl -sS https://example.com/api \\\n  -H \"Authorization: Bearer token\" \\\n  | jq '.items[]'",
     "find /Users/devin/.dotfiles -maxdepth 3 -type f -name '*.lua' -exec grep -Hn 'rex.action' {} + | sort -u",
+    "for f in *.lua; do\n  echo \"checking $f\"\ndone\ncurl -sS https://example.com/api \\\n  -H \"Authorization: Bearer token\" \\\n  | jq '.items[]'",
+    "git diff --stat",
   }
   assert_texts(ch.extract(vt, { agent = "claude", columns = 80 }), expected)
   -- Also works via screen-chrome auto-detection (e.g. over ssh)
@@ -218,9 +219,9 @@ test("agy fenced blocks (tagged, untagged, wrapped, OSC8) skip inline code and c
   }, "\n")
 
   local expected = {
-    "git diff --stat",
-    "curl -sS https://example.com/api \\\n  | jq '.items[]'",
     "find /Users/devin/.dotfiles -maxdepth 3 -type f -name '*.lua' -exec grep -Hn 'rex.action' {} + | sort -u",
+    "curl -sS https://example.com/api \\\n  | jq '.items[]'",
+    "git diff --stat",
   }
   assert_texts(ch.extract(vt, { agent = "agy", columns = 80 }), expected)
   assert_texts(ch.extract(vt, { agent = "ssh", columns = 80 }), expected)
@@ -237,6 +238,96 @@ test("unbroken long URL wrapped across 80 cols joins without space", function()
   }, "\n")
   assert_texts(ch.extract(vt, { agent = "agy", columns = 80 }), {
     part1 .. part2,
+  })
+end)
+
+-- == 7. Section ordering (newest command/turn first, top-to-bottom inside) ===
+
+test("shell commands: most recent command top-to-bottom, then earlier commands reverse-chronological", function()
+  local vt = table.concat({
+    "\27[32m❯\27[0m first\27[20C\27[58:2:1:2:3m~/repo\27[59m",
+    "  `cmd1-a`",
+    "  `cmd1-b`",
+    "\27[32m❯\27[0m second\27[20C\27[58:2:1:2:3m~/repo\27[59m",
+    "  `cmd2-a`",
+    "  `cmd1-b`",
+    "  `cmd2-b`",
+    "\27[32m❯\27[0m jj new\27[20C\27[58:2:1:2:3m~/repo\27[59m",
+    "submodules out of sync:",
+    "  libs/sub-a:",
+    "    At 111111111111 (1 commit(s) ahead of pin 222222222222).",
+    "    Sync submodule to pinned commit:",
+    "      \27[58:2:1:2:4mgit -C /repo submodule update --init -- libs/sub-a\27[59m",
+    "    Or, if you moved the submodule, commit the new pin:",
+    "      \27[58:2:1:2:4mgit -C /repo add -- libs/sub-a && git -C /repo commit\27[59m",
+    "\27[32m❯\27[0m \27[20C\27[58:2:1:2:3m~/repo\27[59m",
+  }, "\n")
+  assert_texts(ch.extract(vt), {
+    "git -C /repo submodule update --init -- libs/sub-a",
+    "git -C /repo add -- libs/sub-a && git -C /repo commit",
+    "cmd2-a",
+    "cmd1-b",
+    "cmd2-b",
+    "cmd1-a",
+  })
+end)
+
+test("multi-turn agent output: newest turn top-to-bottom, then earlier turn top-to-bottom", function()
+  -- Claude
+  local claude_vt = table.concat({
+    "\27[0m\27[48;2;50;50;50m  turn one\27[0m",
+    "\27[0m\27[48;2;50;50;50m  continued\27[0m",
+    "\27[2C\27[0m\27[38;2;177;185;249mturn1-first\27[0m",
+    "",
+    "\27[2C\27[0m\27[38;2;177;185;249mturn1-second\27[0m",
+    "\27[0m\27[48;2;50;50;50m  turn two\27[0m",
+    "\27[2C\27[0m\27[38;2;177;185;249mturn2-first\27[0m",
+    "",
+    "\27[2C\27[0m\27[38;2;177;185;249mturn2-second\27[0m",
+    "❯ ",
+  }, "\n")
+  assert_texts(ch.extract(claude_vt, { agent = "claude", columns = 80 }), {
+    "turn2-first",
+    "turn2-second",
+    "turn1-first",
+    "turn1-second",
+  })
+
+  -- Codex
+  local codex_vt = table.concat({
+    "\27[0m\27[48;2;74;77;84m  turn one\27[0m",
+    "  \27[0m\27[38;2;137;180;250mturn1-first\27[0m",
+    " ",
+    "  \27[0m\27[38;2;137;180;250mturn1-second\27[0m",
+    "\27[0m\27[48;2;74;77;84m  turn two\27[0m",
+    "  \27[0m\27[38;2;137;180;250mturn2-first\27[0m",
+    " ",
+    "  \27[0m\27[38;2;137;180;250mturn2-second\27[0m",
+    "\27[0m\27[48;2;65;69;76m› Ask Codex to do anything\27[0m",
+  }, "\n")
+  assert_texts(ch.extract(codex_vt, { agent = "codex", columns = 80 }), {
+    "turn2-first",
+    "turn2-second",
+    "turn1-first",
+    "turn1-second",
+  })
+
+  -- Agy
+  local agy_vt = table.concat({
+    "\27[0m\27[1m\27[38;5;4m> turn one\27[0m",
+    "    \27[0m\27[38;5;252mturn1-first\27[0m",
+    "",
+    "    \27[0m\27[38;5;252mturn1-second\27[0m",
+    "\27[0m\27[1m\27[38;5;4m> turn two\27[0m",
+    "    \27[0m\27[38;5;252mturn2-first\27[0m",
+    "",
+    "    \27[0m\27[38;5;252mturn2-second\27[0m",
+  }, "\n")
+  assert_texts(ch.extract(agy_vt, { agent = "agy", columns = 80 }), {
+    "turn2-first",
+    "turn2-second",
+    "turn1-first",
+    "turn1-second",
   })
 end)
 
