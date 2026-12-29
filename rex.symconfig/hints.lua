@@ -7,8 +7,29 @@ local panes = require("panes")
 local TERMINAL = "com.superlogical.terminal"
 local MAX_LINES = 300
 
+-- Rex keeps action errors on screen until dismissed. A floating terminal
+-- closes when its command exits, without taking focus or clearing other notices.
+local function notice(message)
+  -- Clear the login banner and hide the cursor before printing.
+  local show = [[
+    printf '\033[?25l\033[2J\033[H\033[1m %s\033[0m' "$1"
+    exec sleep 2
+  ]]
+  panes.check(rex.session.new_layer({
+    bounds = { 0.60, 0.02, 0.38, 0.10 },
+    focus = false,
+    layout = rex.layout.block({
+      flavor = "com.superlogical.terminal.shell",
+      options = {
+        shell = "none",
+        command = { "/bin/sh", "-c", show, "sh", message },
+      },
+    }),
+  }))
+end
+
 -- `find(line)` returns the matches in a line.
-local function pick(ctx, title, find)
+local function pick(ctx, title, find, empty)
   local reply = panes.check(rex.block.call(TERMINAL, "format", {
     block_id = panes.focused(ctx),
     unwrap = true,
@@ -26,7 +47,7 @@ local function pick(ctx, title, find)
       end
     end
   end
-  if #items == 0 then error("No matches in this pane", 0) end
+  if #items == 0 then return notice(empty) end
   return rex.ui.pick({ title = title, items = items })
 end
 
@@ -49,13 +70,13 @@ local function find_prs(line)
 end
 
 local function pane_code_hints(block_id)
-  local reply = rex.block.call(TERMINAL, "format", {
+  local reply, err = rex.block.call(TERMINAL, "format", {
     block_id = block_id,
     format = "vt",
     unwrap = true,
     trim = true,
   })
-  if not reply or not reply.content then return {}, nil end
+  if not reply or not reply.content then return {}, nil, err end
   local proc = rex.block.call(TERMINAL, "process", { block_id = block_id })
   local fg = proc and proc.foreground
   local agent = fg and (fg.name or fg.argv0)
@@ -101,8 +122,10 @@ local function pick_code(ctx, title, include_siblings)
   end
 
   local items, values, seen = {}, {}, {}
+  local focused_error
   for _, src in ipairs(sources) do
-    local extracted, agent = pane_code_hints(src.block_id)
+    local extracted, agent, err = pane_code_hints(src.block_id)
+    if src.block_id == focused then focused_error = err end
     local label = nil
     if src.label ~= nil then
       label = agent and agent ~= "" and agent or src.label
@@ -118,7 +141,10 @@ local function pick_code(ctx, title, include_siblings)
   end
 
   if #items == 0 then
-    error(include_siblings and "No matches in this tab" or "No matches in this pane", 0)
+    -- A failed read of the focused pane needn't hide matches in siblings.
+    if focused_error then error(focused_error, 0) end
+    local where = include_siblings and "tab" or "pane"
+    return notice("No code or commands in this " .. where)
   end
   local chosen = rex.ui.pick({ title = title, items = items })
   return chosen and values[chosen] or nil
@@ -158,7 +184,7 @@ rex.action({
   title = "Open URL From Pane…",
   category = "Pane",
   run = function(ctx)
-    local url = pick(ctx, "Open URL", find_urls)
+    local url = pick(ctx, "Open URL", find_urls, "No URLs in this pane")
     if url then rex.client.queue("client.url.open", { url = url }) end
   end,
 })
@@ -205,8 +231,9 @@ rex.action({
   run = function(ctx)
     local cwd = panes.cwd(panes.focused(ctx))
     local repo = cwd and github_repo(cwd)
-    if not repo then error("No GitHub repository for " .. (cwd or "this pane"), 0) end
-    local pr = pick(ctx, "Open PR in " .. repo, find_prs)
+    if not repo then return notice("No GitHub repository for this pane") end
+    local pr = pick(ctx, "Open PR in " .. repo, find_prs,
+      "No PR numbers in this pane")
     if pr then
       rex.client.queue("client.url.open", {
         url = "https://github.com/" .. repo .. "/pull/" .. pr:sub(2),
