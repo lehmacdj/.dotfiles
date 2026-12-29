@@ -127,7 +127,7 @@ def iter_usage_windows(usage: dict):
     for name in ("primary", "secondary", "tertiary"):
         window = usage.get(name)
         if isinstance(window, dict):
-            yield window
+            yield None, window
 
     # Providers like Antigravity summarize per-model-group worst usage in
     # primary/secondary while exposing all individual rate-limit windows
@@ -139,15 +139,23 @@ def iter_usage_windows(usage: dict):
                 continue
             window = entry.get("window")
             if isinstance(window, dict):
-                yield window
+                group = None
+                identifier = entry.get("id")
+                if isinstance(identifier, str):
+                    prefix, _, period = identifier.rpartition("-")
+                    if prefix and period in ("5h", "weekly"):
+                        group = prefix
+                yield group, window
 
 
-def select_reset_delay(usage: dict, now: Optional[float] = None) -> float:
+def select_reset_delay(
+    usage: dict, now: Optional[float] = None, *, provider: str = ""
+) -> float:
     if now is None:
         now = time.time()
 
     windows = []
-    for window in iter_usage_windows(usage):
+    for group, window in iter_usage_windows(usage):
         resets_at = parse_reset_timestamp(window.get("resetsAt"))
         if resets_at is None or resets_at <= now:
             continue
@@ -158,20 +166,27 @@ def select_reset_delay(usage: dict, now: Optional[float] = None) -> float:
             and not isinstance(used_percent, bool)
             and used_percent >= 100
         )
-        windows.append((exhausted, resets_at))
+        windows.append((group, exhausted, resets_at))
 
     if not windows:
         raise ValueError("CodexBar returned no future reset time")
 
-    exhausted_resets = [
-        resets_at for exhausted, resets_at in windows if exhausted
-    ]
-    if exhausted_resets:
-        # If more than one limit is exhausted, the provider is usable only
-        # after all of those windows have reset.
-        target = max(exhausted_resets)
+    exhausted_groups = {group for group, full, _ in windows if full}
+    if exhausted_groups:
+        # Antigravity refreshes 5h and weekly quotas independently. Wait
+        # for both in a depleted model group, without waiting for other
+        # groups whose summaries can also appear in primary/secondary.
+        if provider != "antigravity":
+            exhausted_groups.clear()
+        elif any(group for group, _, _ in windows):
+            # Only pair summary windows when no detailed quotas are known.
+            exhausted_groups.discard(None)
+        target = max(
+            reset for group, full, reset in windows
+            if full or group in exhausted_groups
+        )
     else:
-        target = min(resets_at for _, resets_at in windows)
+        target = min(reset for _, _, reset in windows)
     return target - now + CODEXBAR_RESET_BUFFER_SECONDS
 
 
@@ -185,7 +200,7 @@ def resolve_time_arg(
 
     usage = fetch_codexbar_usage(provider)
     now_timestamp = now.timestamp() if now is not None else None
-    return select_reset_delay(usage, now=now_timestamp)
+    return select_reset_delay(usage, now=now_timestamp, provider=provider)
 
 
 def parse_time_arg(
@@ -348,6 +363,13 @@ def run_tests() -> None:
             10860,
         ),
         (
+            {
+                "primary": {"usedPercent": 100, "resetsAt": reset_now + 3600},
+                "secondary": {"usedPercent": 20, "resetsAt": reset_now + 7200},
+            },
+            7260,
+        ),
+        (
             # Antigravity reports the highest-used window in primary (weekly)
             # and exposes the shorter 5-hour window in extraRateWindows.
             {
@@ -408,7 +430,7 @@ def run_tests() -> None:
         ),
     )
     for usage, expected in reset_cases:
-        actual = select_reset_delay(usage, now=reset_now)
+        actual = select_reset_delay(usage, now=reset_now, provider="antigravity")
         if actual != expected:
             raise AssertionError(
                 f"reset case: expected {expected}s, got {actual}s"
@@ -438,9 +460,23 @@ def run_tests() -> None:
             seen_providers.append(provider)
             return {
                 "primary": {
-                    "usedPercent": 10,
+                    "usedPercent": 100,
                     "resetsAt": "2026-08-01T13:00:00Z",
                 },
+                "extraRateWindows": [
+                    {
+                        "id": f"antigravity-quota-summary-{name}",
+                        "window": {
+                            "usedPercent": used,
+                            "resetsAt": f"2026-08-01T{hour}:00:00Z",
+                        },
+                    }
+                    for name, used, hour in (
+                        ("gemini-5h", 100, 13),
+                        ("gemini-weekly", 40, 15),
+                        ("other-weekly", 20, 18),
+                    )
+                ],
             }
 
         globals()["fetch_codexbar_usage"] = fake_fetch
@@ -452,9 +488,10 @@ def run_tests() -> None:
                     f"{arg!r}: expected provider {expected_provider!r}, "
                     f"got {seen_providers!r}"
                 )
-            if delay != 3660:
+            expected = 10860 if expected_provider == "antigravity" else 3660
+            if delay != expected:
                 raise AssertionError(
-                    f"{arg!r}: expected 3660s, got {delay}s"
+                    f"{arg!r}: expected {expected}s, got {delay}s"
                 )
     finally:
         globals()["fetch_codexbar_usage"] = original_fetch
