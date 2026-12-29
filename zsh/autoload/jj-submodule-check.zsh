@@ -192,23 +192,23 @@ _jjsm_relation() {
   emulate -L zsh
   local sub=$1 pin=$2 head=$3 behind ahead out
   if ! git -C "$sub" cat-file -e "$pin^{commit}" 2>/dev/null; then
-    reply=(absent "and its pin ${pin[1,12]} isn't in the submodule's clone")
+    reply=(absent "pin ${pin[1,12]} isn't in the submodule's clone")
     return
   fi
   # commits only the pin has, then commits only the checkout has
   if ! out=$(git -C "$sub" rev-list --left-right --count "$pin...$head" \
       2>/dev/null); then
-    reply=(unknown "which git can't compare with its pin ${pin[1,12]}")
+    reply=(unknown "git can't compare with pin ${pin[1,12]}")
     return
   fi
   read -r behind ahead <<<"$out"
   if (( ! behind )); then
-    reply=(ahead "$ahead commit(s) ahead of its pin ${pin[1,12]}")
+    reply=(ahead "$ahead commit(s) ahead of pin ${pin[1,12]}")
   elif (( ! ahead )); then
-    reply=(behind "$behind commit(s) behind its pin ${pin[1,12]}")
+    reply=(behind "$behind commit(s) behind pin ${pin[1,12]}")
   else
     reply=(diverged
-      "$ahead commit(s) ahead of and $behind behind its pin ${pin[1,12]}")
+      "$ahead commit(s) ahead of and $behind behind pin ${pin[1,12]}")
   fi
 }
 
@@ -242,14 +242,21 @@ _jjsm_gitlinks() {
   return 0
 }
 
-# Prints one warning line for each submodule of the repo at $1 that isn't
-# checked out at its pin. Fails, printing nothing, when the pins can't be
-# read, so that callers don't cache that as "in sync".
+# Prints a warning for each submodule of the repo at $1 that isn't checked
+# out at its pin. Fails, printing nothing, when the pins can't be read, so
+# that callers don't cache that as "in sync". When $2 is non-empty, wraps
+# suggested commands in invisible SGR underline-color tags (58:2:1:2:4) so
+# Rex's cmd+b picker extracts them without literal backticks.
 _jjsm_check() {
   emulate -L zsh
-  local root=$1 sm pin head kind rel fix r s sub line out msg
-  local -a filesets
+  local root=$1 tag=${2-} sm pin head kind rel fix r s sub line out msg first=1
+  local cs= ce=
+  local -a filesets lines
   local -A pins idx names
+  if [[ -n $tag ]]; then
+    cs=$'\e[58:2:1:2:4m'
+    ce=$'\e[59m'
+  fi
   # the exact list from git config ("submodule.<name>.path\n<path>"
   # entries); the quick parser is only for the prompt's cache key
   local entry
@@ -265,9 +272,13 @@ _jjsm_check() {
   (( $#_jjsm_paths )) || return 0
 
   if [[ ! -e $root/.git ]]; then
-    print -r -- "This jj workspace ($root) has no git checkout, so its" \
-      "submodules (${(j:, :)_jjsm_paths}) can't be checked out and won't" \
-      "build. Recreate it with \`jj workspace add --colocate\`."
+    msg="Submodules (${(j:, :)_jjsm_paths}) can't be checked out"
+    msg+=" and won't build."
+    print -rl -- \
+      "This jj workspace ($root) has no git checkout." \
+      "  $msg" \
+      "  Recreate it with:" \
+      "    ${cs}jj workspace add --colocate${ce}"
     return 0
   fi
   # the pins: @'s in a jj repo, unless a commit made with git (e.g. a pin
@@ -299,8 +310,11 @@ _jjsm_check() {
   for sm in $_jjsm_paths; do
     pin=${pins[$sm]-}
     if [[ -z $pin ]]; then
-      print -r -- "$sm is listed in .gitmodules, but the checked-out" \
-        "commit pins no submodule there."
+      (( first )) || print -r -- ""
+      first=0
+      msg="Listed in .gitmodules, but the checked-out commit"
+      msg+=" pins no submodule there."
+      print -rl -- "$sm:" "  $msg"
       continue
     fi
     _jjsm_head "$root/$sm"
@@ -332,8 +346,12 @@ _jjsm_check() {
         # not in git's index (e.g. @- predates the submodule): clone it
         _jjsm_url "$root" "${names[$sm]}"
         if [[ -z $REPLY ]]; then
-          print -r -- "$sm isn't checked out (pinned at ${pin[1,12]}), and" \
-            ".gitmodules gives no URL to clone it from."
+          (( first )) || print -r -- ""
+          first=0
+          print -rl -- \
+            "$sm:" \
+            "  Not checked out (pinned at ${pin[1,12]})." \
+            "  .gitmodules gives no URL to clone it from."
           continue
         fi
         fix="git clone ${(q-)REPLY} $sub && "
@@ -342,18 +360,29 @@ _jjsm_check() {
       fix+="git -C $sub checkout --detach $pin"
     fi
 
+    (( first )) || print -r -- ""
+    first=0
     if [[ $kind == missing ]]; then
-      print -r -- "$sm isn't checked out (pinned at ${pin[1,12]})." \
-        "To check it out: \`$fix\`."
+      print -rl -- \
+        "$sm:" \
+        "  Not checked out (pinned at ${pin[1,12]})." \
+        "  Check out submodule:" \
+        "    ${cs}$fix${ce}"
       continue
     fi
-    msg="$sm has ${head[1,12]} checked out, $rel."
-    msg+=" To check out the pin: \`$fix\`."
+    lines=(
+      "$sm:"
+      "  At ${head[1,12]} ($rel)."
+      "  Sync submodule to pinned commit:"
+      "    ${cs}$fix${ce}"
+    )
     if [[ $kind != behind ]]; then
-      msg+=" To pin the checked-out commit:"
-      msg+=" \`git -C $r add -- $s && git -C $r commit\`."
+      lines+=(
+        "  Or, if you moved the submodule, commit the new pin:"
+        "    ${cs}git -C $r add -- $s && git -C $r commit${ce}"
+      )
     fi
-    print -r -- "$msg"
+    print -rl -- "${lines[@]}"
   done
 }
 
@@ -437,7 +466,7 @@ _jjsm_hook() {
       && zf_mv -f "$cache.$$" "$cache"
   fi
   [[ -n $out ]] || return 0
-  _jjsm_json "Submodule check in $root: $out"
+  _jjsm_json "Submodule check in $root:"$'\n'"$out"
   print -r -- "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\"," \
     "\"additionalContext\": $REPLY}}"
 }
@@ -459,7 +488,9 @@ _jjsm_main() {
       ;;
     *)
       _jjsm_root "${1:-.}" || return 0
-      if ! _jjsm_check "$REPLY"; then
+      local tag=
+      [[ -t 1 ]] && tag=1
+      if ! _jjsm_check "$REPLY" "$tag"; then
         print -r -- "jj-submodule-check: couldn't read the submodule pins" \
           "of $REPLY: a git or jj command failed" >&2
         return 1
@@ -482,7 +513,7 @@ _jjsm_precmd() {
     # or failed check keeps the previous warnings and reruns next prompt
     # (but never another repo's warnings)
     local out
-    if out=$(_jjsm_check "$root" 2>/dev/null); then
+    if out=$(_jjsm_check "$root" 1 2>/dev/null); then
       _jjsm_out=$out
       _jjsm_key=$key
     elif [[ $root != "$_jjsm_out_root" ]]; then
@@ -492,7 +523,9 @@ _jjsm_precmd() {
   fi
   [[ -n $_jjsm_out ]] || return 0
   print -P '%F{yellow}submodules out of sync:%f' >&2
-  for line in "${(@f)_jjsm_out}"; do print -r -- "  $line" >&2; done
+  for line in "${(@f)_jjsm_out}"; do
+    print -r -- "${line:+  $line}" >&2
+  done
 }
 
 if [[ $ZSH_EVAL_CONTEXT == toplevel ]]; then
