@@ -20,6 +20,10 @@
 #
 # Tugging comes after the rebase because a local main that was tugged ahead of
 # an outdated main@origin turns into a conflicted bookmark on fetch.
+#
+# All output goes to a log, shown only if the sync fails. Otherwise the log is
+# replaced by a summary and any warnings. The summary compares operations instead
+# of parsing the log, as jj doesn't keep the format of its messages stable.
 set -euo pipefail
 
 die() {
@@ -27,13 +31,24 @@ die() {
   exit 1
 }
 
+# add to the log, and repeat below the summary if the sync succeeds
+warn() {
+  printf '%s\n' "jj-sync: $1"
+  warnings+="jj-sync: $1"$'\n'
+}
+
+# usage: progress [MESSAGE] ; replaces the last message. Terminals only
+progress() {
+  [ ! -t 4 ] || printf '\r\033[K%s' "${1:-}" >&4
+}
+
 current_op() {
   jj --ignore-working-copy op log --no-graph --no-pager -n 1 -T 'id.short()'
 }
 
-# log at the operation $op; usage: query REVSET TEMPLATE
+# log at the operation $op; usage: query REVSET TEMPLATE [OPTION...]
 query() {
-  jj --at-op "$op" log --no-graph --no-pager -r "$1" -T "$2"
+  jj --at-op "$op" log --no-graph --no-pager -r "$1" -T "$2" "${@:3}"
 }
 
 # run a jj command on top of $op without integrating it, and advance $op
@@ -73,11 +88,68 @@ any_of() {
   echo "($revset)"
 }
 
+# usage: list_commits REVSET
+list_commits() {
+  query "$1" \
+    '"  " ++ change_id.shortest(8) ++ " "
+      ++ coalesce(description.first_line(), "(no description set)") ++ "\n"' \
+    --color "$color"
+}
+
 # usage: describe_commits CHANGE_ID...
 describe_commits() {
-  query "$(any_of "$@")" \
-    '"  " ++ change_id.shortest(8) ++ " "
-      ++ coalesce(description.first_line(), "(no description set)") ++ "\n"' >&2
+  list_commits "$(any_of "$@")"
+}
+
+# usage: remote_changes LABEL FROM_OP TO_OP ; the remote bookmarks that differ
+# between two operations and the commits that they gained
+remote_changes() {
+  local op names
+  [ "$2" != "$3" ] || return 0
+  names=$(
+    for op in "$2" "$3"; do
+      jj --at-op "$op" bookmark list --no-pager --all-remotes --color never -T '
+        if(remote && remote != "git" && present, "'"$op"' "
+          ++ name ++ "@" ++ remote ++ " "
+          ++ added_targets.map(|c| c.commit_id()).join(",") ++ "\n")'
+    done | awk -v from="$2" '
+      $1 == from { old[$2] = $3; next }
+      !($2 in old) { print $2 " (new)"; next }
+      { if (old[$2] != $3) print $2; delete old[$2] }
+      END { for (name in old) print name " (deleted)" }
+    ' | sort | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'
+  )
+  [ -n "$names" ] || return 0
+  echo "$1 $names"
+  op=$3
+  list_commits "at_operation($2, remote_bookmarks())..remote_bookmarks()" |
+    awk 'NR <= 10; END { if (NR > 10) print "  and " NR - 10 " more" }'
+}
+
+# usage: local_changes FROM_OP TO_OP ; what happened to the commits that are not
+# on a remote, except for empty ones without a description
+local_changes() {
+  local op kept dropped count
+  op=$2
+  count=$(query "((at_operation($1, visible_heads()) | remote_bookmarks())..)
+    ~ ephemeral()" '"x\n"' | wc -l | tr -d ' ')
+  case "$count" in
+    0) ;;
+    1) echo "Rebased 1 commit" ;;
+    *) echo "Rebased $count commits" ;;
+  esac
+
+  # without visible_heads() this would include commits that only $1 can see
+  kept=$(query "at_operation($1, immutable_heads())..visible_heads()" \
+    'change_id ++ "\n"')
+  op=$1
+  dropped=$(comm -13 <(sort -u <<< "$kept") \
+    <(query 'mutable() ~ ephemeral()' 'change_id ++ "\n"' | sort -u))
+  if [ -n "$dropped" ]; then
+    echo "Dropped, as they became empty or were deleted on the remote:"
+    # shellcheck disable=SC2086 # one id per word
+    describe_commits $dropped
+  fi
 }
 
 other_workspaces() {
@@ -97,15 +169,16 @@ snapshot() {
   while IFS= read -r root; do
     [ -n "$root" ] || continue
     jj -R "$root" status --no-pager > /dev/null 2>&1 ||
-      echo "jj-sync: could not snapshot the workspace at $root" >&2
+      warn "could not snapshot the workspace at $root"
   done <<< "$(other_workspaces)"
   jj status --no-pager > /dev/null || die "nothing changed"
 }
 
 # Advances $op from $start to the synced state, or exits if that has conflicts.
-# Fills held with the change ids of the stacks that were left in place.
+# Sets fetched to the operation after the fetch, and fills held with the change
+# ids of the stacks that were left in place.
 rehearse_sync() {
-  local fetched stacks held_now new_held root bad
+  local stacks held_now new_held root bad
 
   rehearse git fetch
   fetched=$op
@@ -164,8 +237,21 @@ Nothing changed. Run \"jj git fetch\", then \"jj bookmark set\" each to the comm
   fi
 }
 
+# whatever ends the script before sync succeeds counts as a failure, even ^C
+finish() {
+  progress
+  [ -n "$succeeded" ] || cat "$log" >&4
+  rm -f "$log"
+}
+
 sync() {
-  local op start before held root bad attempt
+  local op start fetched synced before held root bad attempt summary
+  # not local: finish needs them after sync returns
+  succeeded='' warnings='' color=never
+  [ ! -t 2 ] || color=always
+  log=$(mktemp "${TMPDIR:-/tmp}/jj-sync-log.XXXXXX")
+  exec 3>&1 4>&2 > "$log" 2>&1
+  trap finish EXIT
 
   for attempt in 1 2 3 4; do
     [ "$attempt" -lt 4 ] ||
@@ -174,27 +260,30 @@ sync() {
     start=$(current_op)
     op=$start
     before=$(problems)
-    echo "Fetching and rehearsing..." >&2
+    warnings=
+    echo "Fetching and rehearsing..."
+    progress "Fetching and rehearsing..."
     rehearse_sync
     snapshot
     [ "$(current_op)" != "$start" ] || break
     echo "jj-sync: the repo changed during the rehearsal, starting over" >&2
   done
 
+  synced=$op
   if [ "$op" != "$start" ]; then
     before=$(problems)
-    jj op integrate "$op"
-    jj workspace update-stale
+    jj op integrate "$op" --color "$color"
+    jj workspace update-stale --color "$color"
     while IFS= read -r root; do
       [ -n "$root" ] || continue
       jj -R "$root" workspace update-stale --quiet ||
-        echo "jj-sync: could not update the workspace at $root" >&2
+        warn "could not update the workspace at $root"
     done <<< "$(other_workspaces)"
   fi
 
   if [ "${#held[@]}" -gt 0 ]; then
-    echo "jj-sync: left these stacks in place, rebasing them would conflict:" >&2
-    describe_commits "${held[@]}"
+    warn "left these stacks in place, rebasing them would conflict:
+$(describe_commits "${held[@]}")"
   fi
 
   op=$(current_op)
@@ -205,7 +294,21 @@ sync() {
     comm -13 <(printf '%s\n' "$before") <(problems) | sed 's/^/  /' >&2
     die "synced, but not pushing. Fix these (see \"jj log\"), then run \"jj push\""
   fi
-  jj-push
+  progress "Pushing..."
+  jj-push --color "$color"
+
+  summary=$(
+    remote_changes Fetched "$start" "$fetched"
+    local_changes "$start" "$synced"
+    remote_changes Pushed "$op" "$(current_op)"
+  )
+  # Warnings of jj and gitleaks, except for the one about having nothing to push
+  warnings+=$(sed -nE -e '/No bookmarks\/tags point to/d' \
+    -e $'/^(\033\\[[0-9;]*m)*Warning:|(^| )WRN /p' "$log")
+  succeeded=1
+  progress
+  printf '%s\n' "${summary:-Nothing to fetch, rebase or push}" >&3
+  [ -z "$warnings" ] || printf '%s\n' "${warnings%$'\n'}" >&4
 }
 
 run_tests() {
@@ -307,9 +410,17 @@ EOF
   run
   synced
   check has "@- & $(subject 'priv: p')"
+  check [ "$(sed -E 's/^  [k-z]+ /  /' <<< "$out")" = "Fetched main@origin
+  remote theirs
+Rebased 5 commits
+Pushed main@origin
+  local 3
+  local 2
+  local 1" ]
   before_op=$(current_op)
   run
   check [ "$status" -eq 0 ]
+  check [ "$out" = "Nothing to fetch, rebase or push" ]
   check [ "$(current_op)" = "$before_op" ]
 
   setup conflict mine2
@@ -348,6 +459,31 @@ EOF
   synced
   check has "$(subject side) & ~(main::) & mutable()"
   check grep -q 'left these stacks' <<< "$out"
+
+  setup already-merged mine1
+  echo 1 > "$tmp/already-merged-remote/mine1"
+  remote_commit unrelated
+  run
+  synced
+  check grep -q '^Dropped' <<< "$out"
+  check grep -q '^  [k-z]* local 1$' <<< "$out"
+
+  setup many-fetched theirs
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11; do remote_commit "file$i"; done
+  run
+  synced
+  check grep -q '^  and 2 more$' <<< "$out"
+
+  setup push-fails theirs
+  echo 'echo "not today" >&2; exit 1' > "$tmp/push-fails.git/hooks/pre-receive"
+  chmod +x "$tmp/push-fails.git/hooks/pre-receive"
+  run
+  check [ "$status" -ne 0 ]
+  check grep -q 'Fetching and rehearsing' <<< "$out"
+  check grep -q 'now at:' <<< "$out"
+  check grep -q 'not today' <<< "$out"
+  check lacks "main@origin & $(subject 'local 3')"
 
   setup bookmark-conflict theirs
   jj new --quiet main -m feature
@@ -390,8 +526,8 @@ EOF
   RACE='jj describe -m racing' RACE_AT='git fetch' RACE_ONCE="$tmp/once1"
   run
   check [ -d "$RACE_ONCE" ]
-  check grep -q 'starting over' <<< "$out"
   synced
+  check has "$(subject racing)"
 
   setup edits-in-rehearsal theirs
   jj workspace add --quiet ../edits-2 -r "$(subject 'local 2')" 2> /dev/null
